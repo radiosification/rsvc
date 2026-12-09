@@ -19,35 +19,17 @@
 /* Derived from Codec2 by David Rowe VK5DGR and contributors.
  * GNU GPL version 3 applies to this copy under section 3 of LGPL 2.1.
  * RSVC changes recorded 2026-12-05 include adapting the bit-packing API.
+ * On 2026-12-08, RSVC separated raw binary packing from Gray-code conversion.
  */
 #include "quantise.h"
 
-static inline unsigned int binary_to_gray(unsigned int x)
-{
-	return x ^ (x >> 1);
-}
-
-static inline unsigned int gray_to_binary(unsigned int g)
-{
-	g ^= g >> 16;
-	g ^= g >> 8;
-	g ^= g >> 4;
-	g ^= g >> 2;
-	g ^= g >> 1;
-	return g;
-}
-
-void rsvc_pack(
+void rsvc_pack_binary(
 	uint8_t *bitArray,		/* The output bit array. */
 	unsigned int *bitIndex, /* Index into the string in BITS, not bytes. */
 	unsigned int field,		/* The bit field to be packed. */
 	unsigned int fieldWidth /* Width of the field in BITS, not bytes. */
 )
 {
-	/* Convert to Gray code if multi-bit */
-	if (fieldWidth > 1)
-		field = binary_to_gray(field);
-
 	do
 	{
 		unsigned int bI = *bitIndex;
@@ -64,7 +46,7 @@ void rsvc_pack(
 	} while (fieldWidth != 0);
 }
 
-int rsvc_unpack(
+unsigned rsvc_unpack_binary(
 	const uint8_t *bitArray, /* The input bit string. */
 	unsigned int *bitIndex,	 /* Index into the string in BITS, not bytes. */
 	unsigned int fieldWidth	 /* Width of the field in BITS, not bytes. */
@@ -75,8 +57,6 @@ int rsvc_unpack(
 		0x1F, 0x3F, 0x7F, 0xFF};
 
 	unsigned int field = 0;
-	unsigned int origWidth = fieldWidth;
-
 	do
 	{
 		unsigned int bI = *bitIndex;
@@ -91,5 +71,16 @@ int rsvc_unpack(
 		fieldWidth -= sliceWidth;
 	} while (fieldWidth != 0);
 
-	return (origWidth > 1) ? gray_to_binary(field) : field;
+	return field;
+}
+
+void rsvc_pack(uint8_t *bits, unsigned *at, unsigned field, unsigned width)
+{
+	rsvc_pack_binary(bits, at, width > 1 ? rsvc_binary_to_gray(field) : field, width);
+}
+
+int rsvc_unpack(const uint8_t *bits, unsigned *at, unsigned width)
+{
+	const unsigned field = rsvc_unpack_binary(bits, at, width);
+	return width > 1 ? rsvc_gray_to_binary(field) : field;
 }

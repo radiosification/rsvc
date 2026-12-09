@@ -17,28 +17,26 @@ void rsvc2400_decoder_init(rsvc2400_decoder *s)
 bool rsvc2400_decode(rsvc2400_decoder *s,int16_t *speech,const uint8_t *bits)
 {
  unsigned at=0;
- const unsigned wi=(unsigned)rsvc_unpack(bits,&at,7);
- const unsigned ei=(unsigned)rsvc_unpack(bits,&at,5);
- const unsigned pair=rsvc_voicing_pairs[(unsigned)rsvc_unpack(bits,&at,6)];
+ unsigned wi,ei;
+ rsvc_unpack_pitch_gain(bits,&at,&wi,&ei);
+ const unsigned pair=rsvc_voicing_pairs[(unsigned)rsvc_unpack(bits,&at,rsvc_voicing_index_bits)];
  lpc12_decode_endpoint(bits,&at,s->previous_endpoint);
- assert(at==47);
- return rsvc_synthesize_frame_20ms(s,speech,wi,ei,pair>>5,pair&31u);
+ assert(at==lpc12_prediction_bit);
+ return rsvc_synthesize_frame_20ms(s,speech,wi,ei,pair>>5,pair&31u,0);
 }
 
 M17_TX_HOT void rsvc2400_encode(rsvc2400_encoder *s,uint8_t *bits,const int16_t *speech)
 {
  rsvc_frame_parameters frame;
  lpc_spectral_vector target;
- rsvc_analyze_frame_20ms(s,speech,&frame,target);
- memset(bits,0,6);
+ rsvc_analyze_frame_20ms(s,speech,&frame,target,NULL);
+ memset(bits,0,RSVC2400_BYTES);
  unsigned at=0;
- rsvc_pack(bits,&at,(unsigned)frame.pitch,7);
- rsvc_pack(bits,&at,frame.gain,5);
+ rsvc_pack_pitch_gain(bits,&at,frame.pitch,frame.gain);
  const unsigned mask_index=rsvc_encode_voicing_pair(frame.first_mask,frame.last_mask);
- rsvc_pack(bits,&at,mask_index,6);
- const bool prediction=lpc12_encode_endpoint(bits,&at,s->previous_endpoint,target,
-                                              s->have_endpoint&&frame.valid_lsp,frame.weights);
- rsvc_pack(bits,&at,prediction,1);
- assert(at==48);
+ rsvc_pack(bits,&at,mask_index,rsvc_voicing_index_bits);
+ lpc12_encode_endpoint(bits,&at,s->previous_endpoint,target,
+                        s->have_endpoint&&frame.valid_lsp,frame.weights);
+ assert(at==lpc12_prediction_bit);
  s->have_endpoint=true;
 }

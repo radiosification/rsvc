@@ -107,7 +107,7 @@ static unsigned octave_lower_period(const int16_t speech[320], unsigned initial,
     unsigned lag = 0;
     const int short_fit = octave_best_period(filtered, initial, &lag);
     const int long_fit = octave_best_period(filtered, initial * 2, &lag);
-    /* Same evidence thresholds as the host trial, rounded on the Q10 scale. */
+    /* Evidence thresholds rounded to Q10. */
     if (long_fit < 799 || long_fit - short_fit < 195)
         return 0;
     return lag * 256;

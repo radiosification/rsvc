@@ -2,17 +2,73 @@ cmake_minimum_required(VERSION 3.16)
 project(rsvc LANGUAGES C)
 
 option(RSVC_BUILD_CLI "Build the host PCM/packet command-line tool" OFF)
+option(RSVC_PACKED_3200 "Store the 3200 bps LPC codebooks in packed form" OFF)
+if(NOT DEFINED RSVC_RATE)
+    set(RSVC_RATE "all")
+endif()
+set(RSVC_RATE "${RSVC_RATE}" CACHE STRING "Codec rate to build (all, 600, 1200, 2400, or 3200)")
+set_property(CACHE RSVC_RATE PROPERTY STRINGS all 600 1200 2400 3200)
+if(NOT RSVC_RATE MATCHES "^(all|600|1200|2400|3200)$")
+    message(FATAL_ERROR "RSVC_RATE must be all, 600, 1200, 2400, or 3200")
+endif()
 
-add_library(rsvc STATIC
-    src/bits.c
-    src/voicing.c
-    src/fast_fft.c
-    src/codec_core.c
-    src/2400/fixed_codec.c
-)
+add_library(rsvc STATIC src/bits.c src/fast_fft.c)
 target_compile_features(rsvc PUBLIC c_std_11)
-target_include_directories(rsvc PUBLIC include PRIVATE src)
+target_include_directories(rsvc PUBLIC include PRIVATE src src/1200)
 target_compile_options(rsvc PRIVATE -Wall -Wextra -ffunction-sections -fdata-sections)
+if(NOT RSVC_RATE STREQUAL "all")
+    target_compile_definitions(rsvc PUBLIC RSVC_RATE=${RSVC_RATE})
+endif()
+
+# The 1200 translation unit compiles private pitch and LPC kernels.
+if(RSVC_RATE MATCHES "^(all|600|2400|3200)$")
+    target_sources(rsvc PRIVATE src/pitch_tracker.c)
+endif()
+if(RSVC_RATE MATCHES "^(all|2400|3200)$")
+    target_sources(rsvc PRIVATE src/voicing.c src/codec_core.c)
+endif()
+if(RSVC_RATE MATCHES "^(all|600)$")
+    set(RSVC_SPECTRAL_SOURCES
+        fft.c kiss_fft.c kiss_fftr.c sine.c
+        envelope.c mbest.c phase.c postfilter.c)
+    list(TRANSFORM RSVC_SPECTRAL_SOURCES PREPEND "src/spectral/")
+    list(PREPEND RSVC_SPECTRAL_SOURCES "src/codec_core_700.c")
+    set(RSVC_SPECTRAL_OPTIONS -O3 -UNDEBUG)
+    set(RSVC_600_PACKET_OPTIONS -O2 -ffp-contract=off -UNDEBUG)
+    if(CMAKE_C_COMPILER_ID STREQUAL "GNU")
+        list(APPEND RSVC_SPECTRAL_OPTIONS -flto -ffat-lto-objects)
+        list(APPEND RSVC_600_PACKET_OPTIONS -flto -ffat-lto-objects)
+    endif()
+    set_source_files_properties(${RSVC_SPECTRAL_SOURCES} PROPERTIES
+        COMPILE_OPTIONS "${RSVC_SPECTRAL_OPTIONS}")
+    set(RSVC_600_PACKET_DEFINES BLOCK_PREFIX_ENABLED BLOCK_NEIGHBOR_ENABLED
+        BLOCK_FIXED_GAIN_SEARCH BLOCK_COMPACT_COARSE BLOCK_Q8_COARSE BLOCK_BFP_COARSE
+        BLOCK_JOINT_VECTORS BLOCK_PACKET_PREDICTION BLOCK_FIXED_UNVOICED_PREDICTION)
+    set_source_files_properties(src/600/codec_160ms.c PROPERTIES
+        COMPILE_OPTIONS "${RSVC_600_PACKET_OPTIONS}"
+        COMPILE_DEFINITIONS "${RSVC_600_PACKET_DEFINES}")
+    # Match the reference's separate decimal exponent conversions in the DSP and packet code.
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        set_source_files_properties(${RSVC_SPECTRAL_SOURCES} PROPERTIES COMPILE_DEFINITIONS _GNU_SOURCE=1)
+    endif()
+    target_sources(rsvc PRIVATE ${RSVC_SPECTRAL_SOURCES} src/600/codec_160ms.c)
+    target_link_libraries(rsvc PUBLIC m)
+endif()
+if(RSVC_RATE MATCHES "^(all|3200)$")
+    target_sources(rsvc PRIVATE src/3200/fixed_codec.c)
+    if(RSVC_PACKED_3200)
+        set_source_files_properties(src/3200/fixed_codec.c PROPERTIES COMPILE_DEFINITIONS DM32_LPC12_PACKED)
+    endif()
+endif()
+if(RSVC_RATE MATCHES "^(all|2400)$")
+    target_sources(rsvc PRIVATE src/2400/fixed_codec.c)
+endif()
+if(RSVC_RATE MATCHES "^(all|1200)$")
+    target_sources(rsvc PRIVATE src/1200/codec_80ms.c)
+endif()
+if(RSVC_RATE MATCHES "^(all|600|1200)$")
+    target_sources(rsvc PRIVATE src/noise_preprocessor.c)
+endif()
 
 if(RSVC_BUILD_CLI)
     add_executable(rsvc_cli tools/rsvc_cli.c)

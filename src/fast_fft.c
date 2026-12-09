@@ -56,6 +56,7 @@ static void fft_last_stage(int32_t re[256],int32_t im[256],bool inverse)
  }
 }
 
+#if !defined(RSVC_RATE) || RSVC_RATE != 600
 /* Clenshaw evaluation of a degree-12 LPC polynomial. Q24 coefficients
  * leave room for the recurrence's worst-case 120-fold growth. This uses
  * one wide multiply per coefficient instead of separate sine/cosine sums. */
@@ -68,6 +69,7 @@ void rsvc_lpc_response(const int32_t q[13],unsigned k,int32_t *re,int32_t *im) {
  *re=(int32_t)((uint32_t)q[0]+m17_smul_shift(c,b1,30)-(uint32_t)b2);
  *im=(int32_t)m17_smul_shift(lpc_sin[k],b1,30);
 }
+#endif
 /* The input exponent comes from the largest coefficient's magnitude,
  * so normalization cannot overflow. */
 static inline int32_t normalize_input(int32_t x,int shift)
@@ -75,6 +77,7 @@ static inline int32_t normalize_input(int32_t x,int shift)
  return shift>=0?x>>shift:(int32_t)((uint32_t)x<<-shift);
 }
 
+#if !defined(RSVC_RATE) || RSVC_RATE != 600
 static inline int32_t restore_ifft_output(int32_t x,unsigned shift,int32_t low,int32_t high)
 {
  if(x>high)return INT32_MAX;
@@ -175,6 +178,7 @@ void rsvc_ifft_harmonics(const int32_t *re,const int32_t *imag,int32_t *out,unsi
 void rsvc_ifft_window(const int32_t *re,const int32_t *imag,int32_t *out) {
  inverse_fft(re,imag,out,256,true);
 }
+#endif
 
 /* Returns a block exponent: spectrum = result * 2^(return value).
  * Normalize only once at the boundary; all butterflies stay integer. */

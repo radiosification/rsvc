@@ -2,24 +2,76 @@
 #pragma once
 
 #include "quantise.h"
+#include "lpc_spectrum.h"
 #include <limits.h>
 #include <string.h>
 
+#ifdef DM32_LPC12_PACKED
+/* Stage zero needs the original width. Later stages fit in signed 12 bits. */
+enum { lpc12_first_rows = 256, lpc12_packed_row_bytes = lpc_endpoint_order * 3 / 2 };
+typedef struct {
+ const int16_t (*first)[lpc_endpoint_order];
+ const uint8_t *packed;
+} lpc12_codebook;
+#include "3200/lpc12_packed_books.h"
+#define LPC12_ABSOLUTE (&lpc12_absolute)
+#define LPC12_RESIDUAL (&lpc12_residual)
+
+static inline void lpc12_expand_pair(const uint8_t *in, int32_t *a, int32_t *b)
+{
+ *a = ((in[0] | (in[1] & 15) << 8) ^ 2048) - 2048;
+ *b = (((in[1] >> 4) | in[2] << 4) ^ 2048) - 2048;
+}
+
+/* Each packed row is 18 bytes. Read the aligned halfword for each pair. */
+static inline void lpc12_read_pair(const uint8_t *row,bool aligned,int32_t *a,int32_t *b)
+{
+#if defined(__csky__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+ uint16_t word;
+ if(aligned) {
+  memcpy(&word,__builtin_assume_aligned(row,2),sizeof word);
+  *a=(int32_t)((uint32_t)word<<20)>>20;
+  *b=(int32_t)(int8_t)row[2]*16+(word>>12);
+ } else {
+  memcpy(&word,__builtin_assume_aligned(row+1,2),sizeof word);
+  *a=((int32_t)((uint32_t)word<<28)>>20)+row[0];
+  *b=(int32_t)((uint32_t)word<<16)>>20;
+ }
+#else
+ (void)aligned;
+ lpc12_expand_pair(row,a,b);
+#endif
+}
+
+static M17_TX_HOT void lpc12_expand_row(int16_t *out, const uint8_t *in)
+{
+ for (unsigned i = 0; i < lpc_endpoint_order; i += 2, in += 3) {
+  int32_t a, b;
+  lpc12_expand_pair(in, &a, &b);
+  out[i] = (int16_t)a;
+  out[i + 1] = (int16_t)b;
+ }
+}
+
+static const uint8_t *lpc12_packed_row(const lpc12_codebook *book, unsigned row)
+{
+ return &book->packed[(row - lpc12_first_rows) * lpc12_packed_row_bytes];
+}
+
+static const int16_t *lpc12_read_row(const lpc12_codebook *book, unsigned index,
+                                     int16_t row[lpc_endpoint_order])
+{
+ if (index < lpc12_first_rows)
+  return book->first[index];
+ lpc12_expand_row(row, lpc12_packed_row(book, index));
+ return row;
+}
+#else
 typedef int16_t lpc12_codebook[lpc_endpoint_order];
 #define LPC12_ABSOLUTE lpc_endpoint_absolute
 #define LPC12_RESIDUAL lpc_endpoint_residual
 #define lpc12_read_row(book, index, row) ((void)(row), (book)[index])
-
-static void lpc12_bound(lpc_spectral_vector vector)
-{
- int32_t previous = 0;
- for (unsigned i = 0; i < lpc_endpoint_order; i++) {
-  const int32_t maximum = 4000 * 8 - (lpc_endpoint_order - i) * 25 * 8;
-  if (vector[i] < previous + 25 * 8) vector[i] = previous + 25 * 8;
-  if (vector[i] > maximum) vector[i] = maximum;
-  previous = vector[i];
- }
-}
+#endif
 
 static void lpc12_seed(lpc_spectral_vector vector, const lpc_spectral_vector previous, bool predictive)
 {
@@ -27,6 +79,7 @@ static void lpc12_seed(lpc_spectral_vector vector, const lpc_spectral_vector pre
   vector[i] = predictive ? (4 * previous[i] + lpc_endpoint_mean[i] + 2) / 5 : 0;
 }
 
+#ifndef RSVC1200_KERNELS
 static unsigned lpc12_error(const int32_t *target, const int32_t *candidate)
 {
  unsigned error = 0;
@@ -37,26 +90,9 @@ static unsigned lpc12_error(const int32_t *target, const int32_t *candidate)
  }
  return error;
 }
+#endif
 
-static inline unsigned lpc12_weighted_term(int32_t difference, unsigned weight)
-{
- /* The seed, signed 16-bit first entry and four packed corrections
-  * bound the difference between the target and a trial entry to 72960.
-  * Divide by eight before squaring so 12 terms weighted by at most four
-  * still fit in uint32_t. */
- const int32_t delta = difference / 8;
- return (unsigned)(delta * delta) << weight;
-}
-
-static unsigned lpc12_weighted_error(const int32_t *target, const int32_t *candidate,
-                                      const uint8_t *weights)
-{
- unsigned error = 0;
- for (unsigned i = 0; i < lpc_endpoint_order; i++)
-  error += lpc12_weighted_term(target[i] - candidate[i], weights[i]);
- return error;
-}
-
+#ifndef DM32_LPC12_PACKED
 static unsigned lpc12_search_weighted(const int32_t *target,
                                      const int16_t (*row)[lpc_endpoint_order],
                                      unsigned entries, const uint8_t *weights)
@@ -73,6 +109,7 @@ static unsigned lpc12_search_weighted(const int32_t *target,
  }
  return best;
 }
+#endif
 
 static inline unsigned lpc12_partial_error(const int32_t *target, const int16_t *row,
                                             unsigned from, unsigned to)
@@ -85,6 +122,7 @@ static inline unsigned lpc12_partial_error(const int32_t *target, const int16_t 
  return error;
 }
 
+#ifndef RSVC1200_KERNELS
 static unsigned lpc12_search_unpacked(const int32_t *target,
                                      const int16_t (*row)[lpc_endpoint_order], unsigned entries)
 {
@@ -105,9 +143,79 @@ static unsigned lpc12_search_unpacked(const int32_t *target,
  return best;
 }
 
+#endif
 
+#ifdef DM32_LPC12_PACKED
+static inline unsigned lpc12_weighted_pair(const int32_t *target,const uint8_t *weights,
+                                          const uint8_t *row,bool aligned)
+{
+ int32_t a,b;
+ lpc12_read_pair(row,aligned,&a,&b);
+ return lpc12_weighted_term(target[0]-a,weights[0])+lpc12_weighted_term(target[1]-b,weights[1]);
+}
 
+static unsigned lpc12_search_weighted(const int32_t *target, const uint8_t *row,
+                                     unsigned entries, const uint8_t *weights)
+{
+ unsigned best = 0, limit = UINT_MAX;
+ for (unsigned k = 0; k < entries; k++, row += lpc12_packed_row_bytes) {
+  unsigned error=lpc12_weighted_pair(target,weights,row,true);
+  if(error>=limit)continue;
+  error+=lpc12_weighted_pair(target+2,weights+2,row+3,false);
+  if(error>=limit)continue;
+  error+=lpc12_weighted_pair(target+4,weights+4,row+6,true);
+  if(error>=limit)continue;
+  error+=lpc12_weighted_pair(target+6,weights+6,row+9,false);
+  if(error>=limit)continue;
+  error+=lpc12_weighted_pair(target+8,weights+8,row+12,true);
+  if(error>=limit)continue;
+  error+=lpc12_weighted_pair(target+10,weights+10,row+15,false);
+  if (error < limit) {
+   limit = error;
+   best = k;
+  }
+ }
+ return best;
+}
 
+static inline unsigned lpc12_packed_pair_error(const int32_t *target,const uint8_t *packed,bool aligned)
+{
+ int32_t a,b;
+ lpc12_read_pair(packed,aligned,&a,&b);
+ const int32_t da = (target[0] - a) / 2;
+ const int32_t db = (target[1] - b) / 2;
+ return (unsigned)(da * da) + (unsigned)(db * db);
+}
+
+static unsigned lpc12_search_packed(const int32_t *target, const uint8_t *packed, unsigned entries)
+{
+ /* Each additional pair only increases the error. Unpack pairs just far
+  * enough to reject a row, in the same order as the unpacked search. */
+ unsigned best_error = UINT_MAX, best = 0;
+ for (unsigned k = 0; k < entries; k++, packed += lpc12_packed_row_bytes) {
+  unsigned error = lpc12_packed_pair_error(target,packed,true);
+  if (error >= best_error) continue;
+  error += lpc12_packed_pair_error(target + 2, packed + 3,false);
+  if (error >= best_error) continue;
+  error += lpc12_packed_pair_error(target + 4, packed + 6,true);
+  error += lpc12_packed_pair_error(target + 6, packed + 9,false);
+  if (error >= best_error) continue;
+  error += lpc12_packed_pair_error(target + 8, packed + 12,true);
+  error += lpc12_packed_pair_error(target + 10, packed + 15,false);
+  if (error < best_error) {
+   best_error = error;
+   best = k;
+  }
+ }
+ return best;
+}
+#endif
+
+#ifdef RSVC_LPC_SPLIT_FINAL
+#include "3200/lpc12_split_final.h"
+#endif
+
+#ifndef RSVC1200_KERNELS
 static void lpc12_search(const lpc_spectral_vector target, const lpc12_codebook *book,
                          lpc_spectral_vector reconstructed, unsigned *indices, unsigned stages,
                          unsigned uniform_width, const uint8_t *weights,bool predictive)
@@ -118,12 +226,27 @@ static void lpc12_search(const lpc_spectral_vector target, const lpc12_codebook 
 
  unsigned offset = 0;
  for (unsigned stage = 0; stage < stages; stage++) {
+#ifdef RSVC_LPC_SPLIT_FINAL
+  if(stage==lpc12_stages-1) {
+   const lpc12_split_book *split=&lpc12_split_modes[predictive];
+   indices[stage]=lpc12_search_split(reconstructed,residual,weights,split);
+   break;
+  }
+#endif
   const unsigned entries = 1u << (uniform_width ? uniform_width : lpc12_endpoint_stage_bits(stage,predictive));
   unsigned best;
+#ifdef DM32_LPC12_PACKED
+  if (weights && stage >= 2)
+   best = lpc12_search_weighted(residual, lpc12_packed_row(book, offset), entries, weights);
+  else
+   best = offset ? lpc12_search_packed(residual, lpc12_packed_row(book, offset), entries)
+                 : lpc12_search_unpacked(residual, book->first, entries);
+#else
   if (weights && stage >= 2)
    best = lpc12_search_weighted(residual, book + offset, entries, weights);
   else
    best = lpc12_search_unpacked(residual, book + offset, entries);
+#endif
   int16_t scratch[lpc_endpoint_order];
   const int16_t *row = lpc12_read_row(book, offset + best, scratch);
   for (unsigned i = 0; i < lpc_endpoint_order; i++) {
@@ -137,7 +260,7 @@ static void lpc12_search(const lpc_spectral_vector target, const lpc12_codebook 
 }
 
 
-static bool lpc12_encode_endpoint(uint8_t *bits, unsigned *at, lpc_spectral_vector previous,
+static void lpc12_encode_endpoint(uint8_t *bits, unsigned *at, lpc_spectral_vector previous,
                                  const lpc_spectral_vector target, bool allow_prediction,
                                  const uint8_t *weights)
 {
@@ -150,16 +273,17 @@ static bool lpc12_encode_endpoint(uint8_t *bits, unsigned *at, lpc_spectral_vect
   lpc12_seed(predicted, previous, true);
   lpc12_search(target, LPC12_RESIDUAL, predicted, predicted_indices,lpc12_stages,0,weights,true);
   if (weights)
-   predictive = (uint64_t)lpc12_predictive_weight*lpc12_weighted_error(target, predicted, weights) <
-                (uint64_t)lpc12_absolute_weight*lpc12_weighted_error(target, absolute, weights);
+   predictive = lpc12_weighted_error(target, predicted, weights) <
+                lpc12_weighted_error(target, absolute, weights);
   else
    predictive = lpc12_error(target, predicted) < lpc12_error(target, absolute);
  }
  const unsigned *indices = predictive ? predicted_indices : absolute_indices;
  for (unsigned stage = 0; stage < lpc12_stages; stage++)
   rsvc_pack(bits, at, (int)indices[stage], lpc12_endpoint_stage_bits(stage,predictive));
+ unsigned mode_bit = lpc12_prediction_bit;
+ rsvc_pack(bits, &mode_bit, predictive, 1);
  memcpy(previous, predictive ? predicted : absolute, sizeof(lpc_spectral_vector));
- return predictive;
 }
 
 static void lpc12_decode_endpoint(const uint8_t *bits, unsigned *at, lpc_spectral_vector previous)
@@ -172,6 +296,12 @@ static void lpc12_decode_endpoint(const uint8_t *bits, unsigned *at, lpc_spectra
  for (unsigned stage = 0; stage < lpc12_stages; stage++) {
   const unsigned width = lpc12_endpoint_stage_bits(stage,predictive);
   const unsigned index = (unsigned)rsvc_unpack(bits, at, width);
+#ifdef RSVC_LPC_SPLIT_FINAL
+  if(stage==lpc12_stages-1) {
+   lpc12_apply_split(previous,&lpc12_split_modes[predictive],index);
+   break;
+  }
+#endif
   int16_t row[lpc_endpoint_order];
   const int16_t *coefficients = lpc12_read_row(book, offset + index, row);
   for (unsigned i = 0; i < lpc_endpoint_order; i++) previous[i] += coefficients[i];
@@ -179,3 +309,4 @@ static void lpc12_decode_endpoint(const uint8_t *bits, unsigned *at, lpc_spectra
  }
  lpc12_bound(previous);
 }
+#endif

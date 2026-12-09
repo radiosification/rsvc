@@ -3,6 +3,11 @@
  * runtime also computes cross terms for two full 64-bit inputs. */
 #pragma once
 #include <stdint.h>
+static inline int32_t rsvc_clamp32(int64_t value)
+{
+    return value > INT32_MAX ? INT32_MAX : value < INT32_MIN ? INT32_MIN : (int32_t)value;
+}
+
 static inline uint32_t m17_product_hi(uint32_t a,uint32_t b,uint32_t *low) {
  uint32_t al=a&65535,ah=a>>16,bl=b&65535,bh=b>>16;
  uint32_t lo=al*bl,t=ah*bl+(lo>>16);
@@ -48,4 +53,24 @@ static inline int32_t rsvc_mul_q15(int32_t sample, int32_t coefficient)
     const uint32_t whole = (uint32_t)(sample >> 15) * (uint32_t)coefficient;
     const int32_t fraction = (int32_t)((uint32_t)sample & 32767u) * coefficient;
     return (int32_t)(whole + (uint32_t)(fraction >> 15));
+}
+
+static inline uint32_t rsvc_isqrt32(uint32_t x) {
+ if(!x)return 0;
+ const unsigned bits=32-__builtin_clz(x);
+ uint32_t y=1u<<((bits+1)/2);
+ if(bits>=6) {
+  /* Round sqrt((mantissa+1)*256) up to seed Newton above the root.
+   * Dropping an even number of bits keeps the rescale a whole shift. */
+  static const uint8_t upper_root[]={
+   66,68,70,72,74,76,77,79,80,82,84,85,
+   87,88,90,91,92,94,95,96,98,99,100,102,
+   103,104,105,107,108,109,110,111,112,114,115,116,
+   117,118,119,120,121,122,123,124,125,126,127,128,
+  };
+  const unsigned shift=(bits-5)/2;
+  const unsigned mantissa=x>>(2*shift);
+  y=((upper_root[mantissa-16]<<shift)+15u)>>4;
+ }
+ for(;;){uint32_t z=(y+x/y)/2;if(z>=y)return y;y=z;}
 }

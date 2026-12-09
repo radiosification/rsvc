@@ -11,8 +11,14 @@ extern "C" {
 
 enum {
     RSVC_SAMPLE_RATE = 8000,
+    RSVC3200_SAMPLES = 160,
+    RSVC3200_BYTES = 8,
     RSVC2400_SAMPLES = 160,
     RSVC2400_BYTES = 6,
+    RSVC1200_SAMPLES = 640,
+    RSVC1200_BYTES = 12,
+    RSVC600_SAMPLES = 1280,
+    RSVC600_BYTES = 12,
 };
 
 /* Caller-owned stream state. Initialize before each stream and keep it across
@@ -37,6 +43,10 @@ typedef struct {
 
 typedef struct {
     int16_t speech[320];
+#if !defined(RSVC_RATE) || RSVC_RATE == 600
+    /* Rate K needs the input position to align pitch with its envelope. */
+    int64_t pitch_samples_seen;
+#endif
     int32_t square[320],filtered[64],memx, memy;
     unsigned previous_bin;
     unsigned previous_voiced_period, pitch_tolerance_q16;
@@ -44,11 +54,16 @@ typedef struct {
     const int16_t *pitch_spectrum;
     unsigned fit_period;
     uint32_t fit_error[20];
+    int32_t input[512],re[257],im[257];
+    uint32_t power[257];
+} rsvc_pitch_state;
+
+typedef struct {
+    rsvc_pitch_state pitch;
     int32_t previous_gain;
     rsvc_highpass_section input_highpass[2];
     int16_t filtered_speech[320];
-    int32_t windowed[320],input[512],re[257],im[257];
-    uint32_t power[257];
+    int32_t windowed[320];
     int32_t previous_endpoint[12];
     bool have_endpoint, previous_low_voice;
 } rsvc_encoder;
@@ -73,15 +88,59 @@ typedef struct {
     int32_t envelope_even_power[128], envelope_remove;
 } rsvc_decoder;
 
+/* When using a single-rate build, compile callers with the same RSVC_RATE
+ * value. Use the same codebook revision at both ends of a stream. */
+#if !defined(RSVC_RATE) || RSVC_RATE == 3200
+typedef rsvc_encoder rsvc3200_encoder;
+typedef rsvc_decoder rsvc3200_decoder;
+
+void rsvc3200_encoder_init(rsvc3200_encoder *state);
+void rsvc3200_decoder_init(rsvc3200_decoder *state);
+/* Packet fields are Gray-coded. The 6-bit midpoint envelope index is Gray-coded
+ * before splitting it across the packet. Use matching 3200 encoder and decoder versions. */
+void rsvc3200_encode(rsvc3200_encoder *state, uint8_t *packet, const int16_t *pcm);
+/* Returns true if either half of the frame is voiced. */
+bool rsvc3200_decode(rsvc3200_decoder *state, int16_t *pcm, const uint8_t *packet);
+#endif
+
+#if !defined(RSVC_RATE) || RSVC_RATE == 2400
 typedef rsvc_encoder rsvc2400_encoder;
 typedef rsvc_decoder rsvc2400_decoder;
 
 void rsvc2400_encoder_init(rsvc2400_encoder *state);
 void rsvc2400_decoder_init(rsvc2400_decoder *state);
-/* Older packets use a different voicing codebook. */
+/* The 2400 bit/s mode shares its voicing codebook with 3200. The initial
+ * 2400 release uses different LPC codebooks. */
 void rsvc2400_encode(rsvc2400_encoder *state, uint8_t *packet, const int16_t *pcm);
 /* Returns true if either half of the frame is voiced. */
 bool rsvc2400_decode(rsvc2400_decoder *state, int16_t *pcm, const uint8_t *packet);
+#endif
+
+#if !defined(RSVC_RATE) || RSVC_RATE == 1200
+typedef rsvc_encoder rsvc1200_encoder;
+typedef rsvc_decoder rsvc1200_decoder;
+
+void rsvc1200_encoder_init(rsvc1200_encoder *state);
+void rsvc1200_decoder_init(rsvc1200_decoder *state);
+void rsvc1200_encode(rsvc1200_encoder *state, uint8_t *packet, const int16_t *pcm);
+void rsvc1200_decode(rsvc1200_decoder *state, int16_t *pcm, const uint8_t *packet);
+#endif
+
+#if !defined(RSVC_RATE) || RSVC_RATE == 600
+/* Joint 600 codes 160 ms in 12 bytes.
+ * Init returns true on success. Destroy each stream context after use. */
+typedef struct { struct rsvc600_encode_context *context; } rsvc600_encoder;
+typedef struct { struct rsvc600_decode_context *context; } rsvc600_decoder;
+
+bool rsvc600_encoder_init(rsvc600_encoder *state);
+bool rsvc600_decoder_init(rsvc600_decoder *state);
+void rsvc600_encoder_destroy(rsvc600_encoder *state);
+void rsvc600_decoder_destroy(rsvc600_decoder *state);
+void rsvc600_encode(rsvc600_encoder *state, uint8_t *packet, const int16_t *pcm);
+/* Returns false on a malformed packet. */
+bool rsvc600_decode(rsvc600_decoder *state, int16_t *pcm, const uint8_t *packet);
+#endif
+
 
 #ifdef __cplusplus
 }
