@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-3.0-or-later */
+/* SPDX-License-Identifier: GPL-3.0-only */
 /* Codec2 integer 512-point FFT, with Q15 twiddles and a /2 scale each stage.
  * Scratch is stack-owned, so independent codec states remain reentrant. */
 #include "fixed_codec.h"

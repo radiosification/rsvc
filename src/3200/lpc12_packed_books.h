@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-3.0-or-later */
+/* SPDX-License-Identifier: GPL-3.0-only */
 #pragma once
 
 static const int16_t lpc12_absolute_first[256][12] = {

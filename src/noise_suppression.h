@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-3.0-or-later */
+/* SPDX-License-Identifier: GPL-3.0-only */
 #ifndef RSVC_NOISE_SUPPRESSION_H
 #define RSVC_NOISE_SUPPRESSION_H
 

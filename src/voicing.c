@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-3.0-or-later */
+/* SPDX-License-Identifier: GPL-3.0-only */
 #include "voicing.h"
 
 /* Joint masks learned from clean speech. The first half occupies the upper five bits. */

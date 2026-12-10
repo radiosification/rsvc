@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-3.0-or-later */
+/* SPDX-License-Identifier: GPL-3.0-only */
 #pragma once
 
 #include "quantise.h"
@@ -99,9 +99,31 @@ static unsigned lpc12_search_weighted(const int32_t *target,
 {
  unsigned best = 0, limit = UINT_MAX;
  for (unsigned k = 0; k < entries; k++, row++) {
+#ifdef RSVC1200_KERNELS
+  unsigned error = 0;
+  error += lpc12_weighted_term(target[0] - (*row)[0], weights[0]) +
+           lpc12_weighted_term(target[1] - (*row)[1], weights[1]);
+  if (error >= limit)
+   continue;
+  error += lpc12_weighted_term(target[2] - (*row)[2], weights[2]) +
+           lpc12_weighted_term(target[3] - (*row)[3], weights[3]);
+  if (error >= limit)
+   continue;
+  error += lpc12_weighted_term(target[4] - (*row)[4], weights[4]) +
+           lpc12_weighted_term(target[5] - (*row)[5], weights[5]) +
+           lpc12_weighted_term(target[6] - (*row)[6], weights[6]) +
+           lpc12_weighted_term(target[7] - (*row)[7], weights[7]);
+  if (error >= limit)
+   continue;
+  error += lpc12_weighted_term(target[8] - (*row)[8], weights[8]) +
+           lpc12_weighted_term(target[9] - (*row)[9], weights[9]) +
+           lpc12_weighted_term(target[10] - (*row)[10], weights[10]) +
+           lpc12_weighted_term(target[11] - (*row)[11], weights[11]);
+#else
   unsigned error = 0;
   for (unsigned i = 0; i < lpc_endpoint_order && error < limit; i++)
    error += lpc12_weighted_term(target[i] - (*row)[i], weights[i]);
+#endif
   if (error < limit) {
    limit = error;
    best = k;

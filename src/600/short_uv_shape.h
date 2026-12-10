@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-only */
 #ifndef CODEC2_SHORT_UV_SHAPE_H
 #define CODEC2_SHORT_UV_SHAPE_H
 

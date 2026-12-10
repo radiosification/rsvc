@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-only */
 static const float gain_trajectory32[2][32][2] = {
     {
         {1.91875267e+01f, 2.85489292e+01f},

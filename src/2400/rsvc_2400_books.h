@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-3.0-or-later */
+/* SPDX-License-Identifier: GPL-3.0-only */
 static const int16_t lpc12_absolute[640][12] = {
   {1814, 2779, 4508, 6538, 10366, 14501, 16224, 18216, 22205, 24316, 26292, 28967},
   {1550, 2659, 3918, 5726, 10834, 12362, 14226, 16503, 18667, 22132, 27042, 28902},

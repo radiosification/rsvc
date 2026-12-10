@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-only */
 #ifndef ANALYSIS_SHAPES_H
 #define ANALYSIS_SHAPES_H
 

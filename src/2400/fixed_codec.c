@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-3.0-or-later */
+/* SPDX-License-Identifier: GPL-3.0-only */
 #include "codec_core.h"
 #include "rsvc_2400_lpc.h"
 #include "voicing.h"

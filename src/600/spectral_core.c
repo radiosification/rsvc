@@ -4,7 +4,7 @@
 #include <math.h>
 #include <assert.h>
 
-#include "codec_core_700.h"
+#include "spectral_core.h"
 #include "pitch_tracker.h"
 #include "spectral/phase.h"
 #include "spectral/postfilter.h"
@@ -16,7 +16,7 @@ bool rsvc_spectral_core_init(rsvc_spectral_core *state, rsvc_pitch_state *pitch_
     state->c2const = rsvc_spectral_c2const_create(RSVC_SAMPLE_RATE, N_S);
     state->n_samp = state->c2const.n_samp;
     state->m_pitch = state->c2const.m_pitch;
-    if (state->n_samp != rsvc700_hop_samples || state->m_pitch != rsvc700_pitch_samples)
+    if (state->n_samp != spectral_hop_samples || state->m_pitch != spectral_pitch_samples)
         return false;
 
     if (pitch_tracker) {
@@ -28,7 +28,7 @@ bool rsvc_spectral_core_init(rsvc_spectral_core *state, rsvc_pitch_state *pitch_
         rsvc_spectral_make_analysis_window(&state->c2const, state->w);
         rsvc_spectral_mel_sample_freqs_kHz(state->level_freqs_kHz, NEWAMP1_K,
                                           rsvc_spectral_ftomel(200.0), rsvc_spectral_ftomel(3700.0));
-        rsvc1200_npp_init(&state->npp_700c);
+        rsvc1200_npp_init(&state->noise_preprocessor);
     } else {
         state->fftr_inv_cfg = rsvc_float_fftr_alloc(FFT_DEC, 1, NULL, NULL);
         state->phase_fft_fwd_cfg = rsvc_float_fft_alloc(NEWAMP1_PHASE_NFFT, 0, NULL, NULL);
@@ -37,6 +37,7 @@ bool rsvc_spectral_core_init(rsvc_spectral_core *state, rsvc_pitch_state *pitch_
             goto failed;
         rsvc_spectral_make_synthesis_window(&state->c2const, state->Pn);
         state->phase_random = 1;
+        state->periodic_limit = TWO_PI;
     }
 
     rsvc_spectral_grid_init(state->rate_K_sample_freqs_kHz);
@@ -95,17 +96,47 @@ static void limit_output(float *pcm, int samples)
 }
 
 void rsvc_synthesize_spectral_10ms(rsvc_spectral_core *state, int16_t *pcm,
-                                  MODEL *model, COMP phase[], float gain)
+                                  MODEL *model, COMP phase[], float gain, float amplitude_scale)
 {
     const int hop = state->n_samp;
-    rsvc_spectral_phase_synth_zero_order(hop, model, &state->ex_phase, phase, &state->phase_random);
+    rsvc_spectral_phase_synth_zero_order(hop, model, &state->ex_phase, phase, &state->phase_random,
+                                         state->periodic_limit);
     rsvc_spectral_postfilter(model, &state->bg_est, &state->phase_random);
+    if (amplitude_scale != 1.0f)
+        for (int h = 1; h <= model->L; ++h)
+            model->A[h] *= amplitude_scale;
     rsvc_spectral_synthesise(hop, state->fftr_inv_cfg, state->Sn_, model, state->Pn, 1);
     for (int i = 0; i < hop; ++i)
         state->Sn_[i] *= gain;
     limit_output(state->Sn_, hop);
+    float squared_derivative = 0.0f, energy = 0.0f;
+    if (state->limit_negative_peaks) {
+        for (int i = 1; i < hop; ++i) {
+            const float delta = state->Sn_[i] - state->Sn_[i - 1];
+            squared_derivative += delta * delta;
+            energy += state->Sn_[i] * state->Sn_[i];
+        }
+        energy /= hop - 1;
+    }
+    /* A low-level isolated peak can be sharper than either adjacent sample. */
+    const bool suppress = state->limit_negative_peaks && (!model->voiced || energy < 1050.0f * 1050.0f);
     for (int i = 0; i < hop; ++i) {
-        const float sample = state->Sn_[i];
+        float sample = state->Sn_[i];
+        if (suppress && i > 0 && i + 1 < hop) {
+            const float before = state->Sn_[i - 1], after = state->Sn_[i + 1];
+            const float rise = sample - before, fall = sample - after;
+            const float rebound = fminf(fabsf(rise), fabsf(fall));
+            if (rise * fall > 0 && rebound > 165.0f && 1.5f * fabsf(after - before) <= rebound) {
+                const float remaining = (squared_derivative - rise * rise - fall * fall) / (hop - 3);
+                const float strength = 4.70f * sqrtf(fmaxf(remaining, 256.0f));
+                if (rebound > strength)
+                    sample -= copysignf(0.75f * (rebound - strength), rise);
+            }
+        }
+        if (state->limit_negative_peaks && sample < -29500.0f) {
+            const float excess = -sample - 29500.0f;
+            sample = -29500.0f - 3260.0f * excess / (excess + 3260.0f);
+        }
         pcm[i] = sample > 32767.0 ? 32767 : sample < -32767.0 ? -32767 : (int16_t)sample;
     }
 }

@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-only */
 #ifndef CODEC2_BLOCK_SYNTHESIS_H
 #define CODEC2_BLOCK_SYNTHESIS_H
 
@@ -93,6 +94,24 @@ static void recover_transient(float spectrum[GRID], const float left[GRID], cons
         spectrum[k] += band * boost;
     }
 }
+
+#if defined(BLOCK_SUBFRAME_REFINEMENT) || defined(BLOCK_SUBFRAME_PREDICTOR)
+static void add_subframe_correction(float spectrum[GRID], const float correction[SUBFRAME_BANDS], int shape_only)
+{
+    float sum = 0.0f;
+    for (int k = 0; k < GRID; k++) {
+        const int position = k > 2 ? k - 2 : 0;
+        const int band = position / 5;
+        const float delta = band >= SUBFRAME_BANDS - 1 ? correction[SUBFRAME_BANDS - 1] :
+            correction[band] + 0.2f * (position % 5) * (correction[band + 1] - correction[band]);
+        spectrum[k] += delta;
+        sum += delta;
+    }
+    if (shape_only)
+        for (int k = 0; k < GRID; k++)
+            spectrum[k] -= sum / GRID;
+}
+#endif
 
 static void emphasise_speech_band(float spectrum[GRID], const float frequencies[GRID],
                                    enum SpectrumInterpolation profile, int voiced, float level)
@@ -271,11 +290,80 @@ static void adjust_voiced_phase(COMP phase[MAX_AMP + 1], const MODEL *model,
     }
 }
 
+#ifdef BLOCK_MIXED_EXCITATION
+void gain32_set_mixed_excitation(float fraction, int upper_only, int dense_unvoiced);
+void gain32_set_exact_oscillators(int enabled);
+void gain32_set_continuous_noise(int variant);
+
+static float excitation_fraction(enum Allocation mode, int code, int hop)
+{
+    if (code < 0)
+        return 0.0f;
+    if (mode == COARSE_EXCITATION_LEVEL)
+        return 0.28f * code;
+    const float early = (code & 2) ? 0.72f : 0.0f;
+    const float late = (code & 1) ? 0.72f : 0.0f;
+    return hop < 2 ? early : hop == 2 ? 0.5f * (early + late) : late;
+}
+
+static void set_block_excitation(enum SpectrumInterpolation profile, const float shape[GRID],
+                                 const float frequencies[GRID], int transition, int hop, float pitch_hz)
+{
+    float fraction = 0.0f;
+    const int edges = profile == SPECTRUM_MIXED_EDGE || profile == SPECTRUM_PHASE_GRID_NOISE_EDGES;
+    const int noise_bands = profile == SPECTRUM_PHASE_GRID_NOISE_BANDS;
+    if (profile == SPECTRUM_MIXED_FIXED || profile == SPECTRUM_MIXED_UPPER) {
+        fraction = 0.50f;
+    } else if (profile == SPECTRUM_MIXED_LIGHT) {
+        fraction = 0.12f;
+    } else if (profile == SPECTRUM_MIXED_ADAPTIVE || profile == SPECTRUM_MIXED_DENSE ||
+               profile == SPECTRUM_MIXED_PITCH || noise_bands || (edges && transition)) {
+        float lower = 0.0f, upper = 0.0f;
+        float upper_peak = -INFINITY;
+        int mid_count = 0, high_count = 0;
+        for (int k = 0; k < GRID; k++) {
+            if (frequencies[k] >= 2.35f && frequencies[k] <= 3.65f) {
+                upper += shape[k];
+                upper_peak = fmaxf(upper_peak, shape[k]);
+                high_count++;
+            } else if (frequencies[k] >= 0.65f && frequencies[k] <= 1.65f) {
+                lower += shape[k];
+                mid_count++;
+            }
+        }
+        if (mid_count && high_count) {
+            const float high_mean = upper / high_count;
+            const float tilt = high_mean - lower / mid_count;
+            const float evidence = fminf(1.0f, fmaxf(0.0f, (tilt + 23.0f) / 18.0f));
+            if (noise_bands) {
+                const float flatness = limit_spectrum((10.0f - (upper_peak - high_mean)) / 8.0f, 0.0f, 1.0f);
+                fraction = (transition ? 0.62f : 0.42f) * flatness * evidence;
+            } else if (edges) {
+                const int nearest = transition < 0 ? 1 : 2;
+                fraction = (hop == nearest ? 0.75f : 0.28f) * evidence;
+            } else {
+                fraction = transition ? 0.25f + 0.55f * evidence : 0.35f * evidence;
+            }
+        }
+    }
+    if (profile == SPECTRUM_MIXED_PITCH)
+        fraction *= fminf(1.0f, fmaxf(0.0f, (pitch_hz - 145.0f) / 60.0f));
+    const int upper_only = profile == SPECTRUM_MIXED_UPPER || edges || noise_bands;
+    gain32_set_mixed_excitation(fraction, upper_only, profile == SPECTRUM_MIXED_DENSE);
+    if (profile >= SPECTRUM_PHASE_GRID_CONTINUOUS_SHORT && profile <= SPECTRUM_PHASE_GRID_CONTINUOUS_BALANCED)
+        gain32_set_continuous_noise(profile - SPECTRUM_PHASE_GRID_CONTINUOUS_SHORT);
+}
+#endif
+
 static float spectral_power_midpoint(float left, float right)
 {
     return fmaxf(left, right) - 3.0103f +
            4.342945f * log1pf(expf(-0.2302585f * fabsf(left - right)));
 }
+
+#ifdef BLOCK_TRAINED_QUARTERS
+#include "block_quarter_tables.h"
+#endif
 
 static int quarter_bits(enum Allocation mode)
 {
@@ -284,11 +372,16 @@ static int quarter_bits(enum Allocation mode)
 
 static float quarter_correction(enum Allocation mode, int voiced, int code, int bin)
 {
+#ifdef BLOCK_TRAINED_QUARTERS
+    const float *table = quarter_correction_tables[quarter_bits(mode) - 2][voiced];
+    return table[code * GRID + bin];
+#else
     (void)mode;
     (void)voiced;
     (void)code;
     (void)bin;
     return 0.0f;
+#endif
 }
 
 static float quarter_spectrum(float left, float right, float frequency, enum Allocation mode, int code)

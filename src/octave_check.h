@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-3.0-or-later */
+/* SPDX-License-Identifier: GPL-3.0-only */
 #ifndef DM32_OCTAVE_CHECK_H
 #define DM32_OCTAVE_CHECK_H
 
@@ -19,7 +19,7 @@ static int octave_normalized_score(octave_window_sums sums, int32_t sum_xy)
     /* Scale both energies together so the product fits the native square root. */
     const int exponent = 16 - __builtin_clz(x_energy | y_energy);
     const unsigned shift = exponent > 0 ? (unsigned)exponent : 0;
-    const uint32_t norm = root((x_energy >> shift) * (y_energy >> shift));
+    const uint32_t norm = rsvc_isqrt32((x_energy >> shift) * (y_energy >> shift));
     if (!norm)
         return 0;
     const int32_t cross = sum_xy - sums.x * sums.y / octave_comparison_radius;

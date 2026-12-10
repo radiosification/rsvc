@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-3.0-or-later */
+/* SPDX-License-Identifier: GPL-3.0-only */
 /* Joint LPC codebooks for pairs of frames with mixed voicing. */
 static const int16_t mixed_pair_books[4][mixed_pair_entries][2][spectral_order] = {
     {

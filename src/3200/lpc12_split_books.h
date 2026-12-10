@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-3.0-or-later */
+/* SPDX-License-Identifier: GPL-3.0-only */
 /* Final-stage split VQ trained on clean speech from separate speakers. */
 #pragma once
 

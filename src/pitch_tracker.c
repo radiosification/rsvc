@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-3.0-or-later */
+/* SPDX-License-Identifier: GPL-3.0-only */
 #include "pitch_tracker.h"
 
 #include <limits.h>
@@ -205,12 +205,6 @@ static int voicing(rsvc_pitch_state *s,unsigned period) {
 #pragma GCC push_options
 #pragma GCC optimize ("unroll-loops")
 #endif
-/* The 2400 core also uses this correlation check. */
-static inline uint32_t root(uint32_t value)
-{
-    return rsvc_isqrt32(value);
-}
-
 #include "octave_check.h"
 #if defined(__csky__) && !defined(RSVC1200_KERNELS)
 #pragma GCC pop_options
@@ -545,7 +539,7 @@ RSVC_PITCH_API M17_TX_HOT rsvc_pitch_estimate rsvc_pitch_analyze(rsvc_pitch_stat
  s->fit_period=0;
  enum { envelope_center=160, radius=lpc12_pitch_window_size/2, low_pitch_period=96*256 };
  /* A single-rate build can select the short-window center at compile time. */
-#if defined(RSVC_RATE) && (RSVC_RATE == 600)
+#if defined(RSVC_RATE) && RSVC_RATE == 600
  (void)timing;
  const unsigned short_center=envelope_center;
 #elif defined(RSVC_RATE) || defined(RSVC1200_KERNELS)
@@ -744,3 +738,4 @@ RSVC_PITCH_API M17_TX_HOT unsigned rsvc_pitch_band_mask(const rsvc_pitch_state *
 #endif
  return mask;
 }
+

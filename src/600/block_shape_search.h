@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-only */
 #ifndef CODEC2_BLOCK_SHAPE_SEARCH_H
 #define CODEC2_BLOCK_SHAPE_SEARCH_H
 

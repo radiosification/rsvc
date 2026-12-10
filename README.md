@@ -71,9 +71,9 @@ when decoding.
 
 ## Licenses
 
-RSVC 2400 is distributed as a whole under the GNU General Public License,
-version 3 (`GPL-3.0-only`). Individual files marked `GPL-3.0-or-later`
-retain those terms when used separately. See [LICENSE](LICENSE).
+RSVC's own code and the distribution as a whole are licensed under the GNU
+General Public License, version 3 only (`GPL-3.0-only`). This applies to all
+bitrates. See [LICENSE](LICENSE).
 
 The 600 bit/s build includes Codec2 spectral code with LGPL 2.1 notices and
 Kiss FFT with BSD notices. The individual source files retain their attribution

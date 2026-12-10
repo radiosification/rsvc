@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-3.0-or-later */
+/* SPDX-License-Identifier: GPL-3.0-only */
 
 /* 64 log-spaced references over 50–397 Hz, in Q32 turns per sample at 8 kHz. */
 static const uint32_t reference_pitches[64] = {

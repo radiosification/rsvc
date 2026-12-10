@@ -131,13 +131,24 @@ static void sample_envelope(const int32_t power[257],uint32_t wo,int L,int32_t g
  for(int m=1;m<=L;m++) {
   edge+=wo;
   const uint32_t next=envelope_at_edge(power,edge);
-  const uint32_t sum=next-previous;
+  uint32_t sum=next-previous;
+#ifdef RSVC1200_KERNELS
+  /* Narrow the LPC envelope measurement at widely spaced harmonics. */
+  const uint32_t minimum_pitch=((UINT64_C(157)<<32)+RSVC_SAMPLE_RATE/2)/RSVC_SAMPLE_RATE;
+  const uint32_t upper_edge=((UINT64_C(1700)<<32)+RSVC_SAMPLE_RATE/2)/RSVC_SAMPLE_RATE;
+  if(wo>=minimum_pitch && edge<upper_edge) {
+   const uint32_t center=edge-wo/2,quarter=wo/4;
+   const uint32_t inner=envelope_at_edge(power,center+quarter)-envelope_at_edge(power,center-quarter);
+   sum=(uint32_t)(((uint64_t)sum*84u+(uint64_t)inner*88u+64u)>>7);
+  }
+#endif
   previous=next;
   amp[m]=sum?(int32_t)exp2q((log2q(sum)+gain)/2+8*65536):0;
   if(amp[m]>33554431)amp[m]=33554431;
  }
 }
 
+#ifndef RSVC1200_KERNELS
 static int32_t scale_tilt_tap(int32_t tap,int32_t correction,int32_t reciprocal,unsigned shift)
 {
  /* The normalized reciprocal represents a factor of at least one, so
@@ -169,12 +180,9 @@ static int32_t spectral_tilt(int32_t lpc[spectral_order+1])
    if(j!=mirror)lpc[mirror]=scale_tilt_tap(right,mul(reflection,left,synthesis_q),reciprocal,shift);
   }
  }
- #ifdef RSVC1200_KERNELS
- return lpc[1]>-one&&lpc[1]<0?(9*lpc[1])/20:0;
-#else
  return lpc[1]>-one&&lpc[1]<0?lpc[1]/2:0;
-#endif
 }
+#endif
 
 static int32_t spectral_envelope(rsvc_decoder *s,int32_t ak[spectral_order+1],
                                  int32_t re[129],int32_t im[129])
@@ -277,12 +285,7 @@ static void amplitudes(rsvc_decoder *s,const uint32_t lsp[spectral_order],uint32
   s->envelope_key[j]=key;
  }
  if(!same) {
-#ifdef RSVC1200_KERNELS
-  int32_t *ak=s->tilt_lpc;
-  s->tilt_valid=false;
-#else
   int32_t ak[spectral_order+1];
-#endif
   lsp_lpc(lsp,ak);
   s->envelope_gain=spectral_envelope(s,ak,re,im);
   s->envelope_valid=true;
@@ -317,104 +320,6 @@ static uint32_t sample_peak(const int32_t *samples, unsigned count) {
  }
  return peak;
 }
-#ifdef RSVC1200_KERNELS
-static int32_t tilt_log_power(const int32_t samples[80],uint32_t peak)
-{
- if(!peak)return 0;
- /* Scale to 12 bits so the sum of 80 squares fits in 32 bits. */
- const int bits=20-__builtin_clz(peak);
- const int down=bits>0?bits:0;
- uint32_t power=0;
- for(unsigned j=0;j<80;j++) {
-  const int32_t sample=samples[j]>>down;
-  power+=(uint32_t)(sample*sample);
- }
- const int32_t level=log2q(power)+(2*down-16)*65536-log2q(80);
- return level>0?level:0;
-}
-
-#ifdef __csky__
-__attribute__((noinline,optimize("Os")))
-#endif
-static uint32_t apply_spectral_tilt(rsvc_decoder *s,uint32_t peak)
-{
- /* All level differences are Q16 log2 power. Enable the filter from
-  * 12 to 30 dB above the floor, with the reference tracker rates per hop. */
- enum { floor_min=217706,floor_max=1741647,margin=261247,span=391871,
-        floor_rise=653,floor_fall=2621 };
- int32_t *samples=s->overlap;
- const int32_t level=tilt_log_power(samples,peak);
- int32_t floor=s->tilt_noise_floor;
- if(floor) {
-  if(level>floor+floor_rise)floor+=floor_rise;
-  else if(level<floor-floor_fall)floor-=floor_fall;
-  else floor=level;
- } else floor=level;
- if(floor<floor_min)floor=floor_min;
- if(floor>floor_max)floor=floor_max;
- s->tilt_noise_floor=floor;
-
- const int32_t above=level-floor-margin;
- /* The tilt is a property of the envelope. Only step down the LPC
-  * polynomial once, when a hop first needs tilt for this envelope. */
- int32_t target=0;
- if(above>0) {
-  if(!s->tilt_valid) {
-   s->tilt_target=spectral_tilt(s->tilt_lpc);
-   s->tilt_valid=true;
-  }
-  target=s->tilt_target;
-  if(target&&above<span)target=(int32_t)(rsvc_mul_wide(target,above)/span);
- }
-
- int32_t previous=s->tilt_input;
- s->tilt_input=samples[79];
- const int32_t step=s->tilt_previous-target;
- int32_t tap_magnitude=-s->tilt_previous;
- s->tilt_previous=target;
- if(!peak||(!target&&!step))return peak;
-
- /* Both reflection coefficients are nonpositive. Carry the remainder
-  * of their integer interpolation to keep the division's exact rounding. */
- int32_t increment=step/80,remainder=step%80;
- if(remainder<0){remainder+=80;increment--;}
- unsigned error=0;
-
- /* Interpolate the one delayed tap over the overlap-add hop, before
-  * restoring the block power and passing through the existing limiter. */
- peak=0;
- for(unsigned j=0;j<80;j++) {
-  tap_magnitude+=increment;
-  error+=(unsigned)remainder;
-  if(error>=80){error-=80;tap_magnitude++;}
-  const int32_t input=samples[j];
-  /* The Q20 tap has magnitude at most 0.5. Split the fractional
-   * sample into 12-bit and 8-bit pieces so the products stay 32-bit. */
-  const int32_t tap=-tap_magnitude;
-  const int32_t whole=(previous>>20)*tap;
-  const uint32_t fraction=(uint32_t)previous&1048575u;
-  const int32_t middle=(int32_t)(fraction>>12)*tap;
-  const int32_t tail=(int32_t)(fraction&4095u)*tap;
-  const int32_t term=whole+((middle+(tail>>12))>>8);
-  const int32_t value=rsvc_clamp32((int64_t)input+term);
-  samples[j]=value;
-  const uint32_t magnitude=value<0?0u-(uint32_t)value:(uint32_t)value;
-  if(magnitude>peak)peak=magnitude;
-  previous=input;
- }
- if(!peak)return 0;
- const int32_t filtered=tilt_log_power(samples,peak);
- const uint32_t gain=exp2q((level-filtered)/2+16*65536);
- peak=0;
- for(unsigned j=0;j<80;j++) {
-  const int32_t sample=rsvc_clamp32(rsvc_mul_wide(samples[j],(int32_t)gain)>>16);
-  samples[j]=sample;
-  const uint32_t magnitude=sample<0?0u-(uint32_t)sample:(uint32_t)sample;
-  if(magnitude>peak)peak=magnitude;
- }
- return peak;
-}
-#endif
 
 typedef struct {
  int32_t re,im;
@@ -670,7 +575,6 @@ static void synthesize(rsvc_decoder *s,int16_t *out,uint32_t start,uint32_t wo,i
  }
  s->overlap[79]=pcm[0];
 #ifdef RSVC1200_KERNELS
- peak=apply_spectral_tilt(s,peak);
  if(peak>30000*256){uint32_t ratio=(30000u*256u)/(peak>>15);uint32_t gain=ratio*ratio>>15;
   for(unsigned j=0;j<80;j++)s->overlap[j]=mul(s->overlap[j],(int32_t)gain,15);
   peak=sample_peak(s->overlap,80);
@@ -894,7 +798,11 @@ static inline int64_t segment_power(const int16_t *samples,unsigned count)
 __attribute__((noinline,noclone,optimize("O2")))
 #endif
 static unsigned lpc_analyze(const int32_t windowed[320],uint32_t lsps[spectral_order],
-                            const int32_t bandwidth[spectral_order+1],int32_t *gain) {
+                            const int32_t bandwidth[spectral_order+1],int32_t *gain
+#ifdef RSVC1200_KERNELS
+                            ,int32_t *analyzed_gain
+#endif
+                            ) {
  uint32_t peak=1;
  for(unsigned i=21;i<300;i++){uint32_t a=windowed[i]<0?0u-(uint32_t)windowed[i]:(uint32_t)windowed[i];if(a>peak)peak=a;}
  int down=18-__builtin_clz(peak);int16_t samples[279];
@@ -970,6 +878,9 @@ static unsigned lpc_analyze(const int32_t windowed[320],uint32_t lsps[spectral_o
   *gain=elog;
   return 0;
  }
+#ifdef RSVC1200_KERNELS
+ *analyzed_gain=elog;
+#endif
  for(unsigned j=0;j<=spectral_order;j++)a[j]=mul(a[j],bandwidth[j],30);
  if(lpc_lsps(a,lsps,spectral_order)!=spectral_order)
   for(unsigned j=0;j<spectral_order;j++)lsps[j]=(uint32_t)(((uint64_t)j<<31)/spectral_order);

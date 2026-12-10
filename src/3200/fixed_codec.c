@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-3.0-or-later */
+/* SPDX-License-Identifier: GPL-3.0-only */
 #include "codec_core.h"
 #define RSVC_LPC_SPLIT_FINAL
 #include "lpc12_predictive.h"

@@ -1,5 +1,10 @@
+/* SPDX-License-Identifier: GPL-3.0-only */
 #ifndef CODEC2_BLOCK_PACKET_PREDICTION_H
 #define CODEC2_BLOCK_PACKET_PREDICTION_H
+
+#ifdef BLOCK_PACKET_PREDICTION_FIT
+#include "block_packet_prediction_tables.h"
+#endif
 
 enum { PREDICTOR_TERMS = 3, PREDICTION_BANDS = 5 };
 struct prediction_input {
@@ -43,6 +48,57 @@ static int packet_prediction_context(const struct frame *frame, struct predictio
     return input->distance <= 100.0f;
 }
 
+enum { voiced_terms = 4, voiced_bands = 6 };
+
+static bool voiced_prediction_terms(const struct frame *frame, enum Allocation mode,
+                                    const float current[SHAPE_DIM], float input[voiced_terms][GRID])
+{
+    if (!frame->voiced || !packet_prediction_eligible(frame))
+        return false;
+    const struct frame *prior = frame - 1;
+    const struct spectral_codebook *book = shape_books(prior, mode);
+    float coarse_buffer[SHAPE_DIM], fine_buffer[SHAPE_DIM];
+    const float *coarse = coarse_codeword(book, prior->first, coarse_buffer);
+    const float *fine = fine_codeword(book + 1, prior, mode, fine_buffer);
+    float change = 0.0f;
+    for (int k = 0; k < GRID; ++k) {
+        const float distance = coarse[GRID + k] - 1.25f * current[k];
+        input[0][k] = fine[GRID + k];
+        input[1][k] = distance;
+        input[2][k] = fine[GRID + k] - 1.25f * fine[k];
+        input[3][k] = current[GRID + k] - 1.25f * current[k];
+        change += distance * distance;
+    }
+    return change <= 50.0f * GRID;
+}
+
+#include "voiced_prediction.h"
+
+static void apply_voiced_prediction(struct frame *frame, enum Allocation mode)
+{
+    const struct spectral_codebook *book = shape_books(frame, mode);
+    float expanded[SHAPE_DIM], input[voiced_terms][GRID];
+    const float *coarse = coarse_codeword(book, frame->first, expanded);
+    if (!voiced_prediction_terms(frame, mode, coarse, input))
+        return;
+    const float (*coefficients)[voiced_bands][voiced_terms] = voiced_prediction[frame->full_shape];
+    for (int anchor = 0; anchor < 2; ++anchor) {
+        float pred[GRID], mean = 0.0f;
+        for (int k = 0; k < GRID; ++k) {
+            const int label = k * voiced_bands / GRID;
+            pred[k] = 0.0f;
+            for (int j = 0; j < voiced_terms; ++j)
+                pred[k] += coefficients[anchor][label][j] * input[j][k];
+            mean += pred[k];
+        }
+        mean /= GRID;
+        for (int k = 0; k < GRID; ++k)
+            frame->spectrum_prediction[anchor * GRID + k] = (anchor ? 1.0f : 0.8f) *
+                limit_spectrum(pred[k] - mean, -5.00f, 5.00f);
+    }
+    frame->innovation_scale = 1.0f;
+}
+
 static void centre_prediction(float prediction[GRID], float anchor_scale)
 {
     float mean = 0.0f;
@@ -55,6 +111,14 @@ static void centre_prediction(float prediction[GRID], float anchor_scale)
 
 static void prepare_spectrum_prediction(struct frame *frame, enum Allocation mode)
 {
+    if (mode == COARSE_GAIN_PACKET_PREDICT_UNVOICED && frame->voiced) {
+        apply_voiced_prediction(frame, mode);
+        return;
+    }
+#ifdef BLOCK_PREDICTIVE_INNOVATIONS
+    if (innovation_book_mode(mode) && frame->voiced)
+        return;
+#endif
     if ((mode == COARSE_GAIN_PACKET_PREDICT_VOICED || mode == COARSE_GAIN_PACKET_PREDICT_FITTED_VOICED)
         && !frame->voiced)
         return;
@@ -69,6 +133,30 @@ static void prepare_spectrum_prediction(struct frame *frame, enum Allocation mod
 
     float *middle = frame->spectrum_prediction;
     float *end = middle + GRID;
+#ifdef BLOCK_PACKET_PREDICTION_FIT
+    if ((mode >= COARSE_GAIN_PACKET_PREDICT_FITTED && mode <= COARSE_GAIN_PACKET_PREDICT_FITTED_EARLY_UV) ||
+        mode == COARSE_GAIN_PACKET_PREDICT_FACTOR_FITTED_UV) {
+        const int early_only = mode == COARSE_GAIN_PACKET_PREDICT_FITTED_EARLY ||
+                               mode == COARSE_GAIN_PACKET_PREDICT_FITTED_EARLY_UV ||
+                               mode == COARSE_GAIN_PACKET_PREDICT_FACTOR_FITTED_UV;
+        const float (*coefficient)[PREDICTION_BANDS][PREDICTOR_TERMS] =
+            packet_prediction_coefficients[frame->voiced][input.distance > 25.0f];
+        for (int k = 0; k < GRID; k++) {
+            const int band = k * PREDICTION_BANDS / GRID;
+            middle[k] = end[k] = 0.0f;
+            for (int j = 0; j < PREDICTOR_TERMS; j++) {
+                middle[k] += input.term[j][k] * coefficient[0][band][j];
+                if (!early_only)
+                    end[k] += input.term[j][k] * coefficient[1][band][j];
+            }
+        }
+        centre_prediction(middle, 0.8f);
+        if (!early_only)
+            centre_prediction(end, 1.0f);
+        frame->innovation_scale = mode == COARSE_GAIN_PACKET_PREDICT_FITTED_SCALED ? 0.88f : 1.0f;
+        return;
+    }
+#endif
 
     const int adaptive = mode == COARSE_GAIN_PACKET_PREDICT_ADAPTIVE ||
                          mode == COARSE_GAIN_PACKET_PREDICT_ADAPTIVE_UV ||
@@ -110,15 +198,72 @@ static void apply_frame_spectrum_prediction(struct frame *frame, enum Allocation
     const struct spectral_codebook *books = shape_books(frame, mode);
     float target[SHAPE_DIM];
     packet_fine_target(frame, books, target);
+#ifdef BLOCK_PREDICTIVE_INNOVATIONS
+    if (innovation_book_mode(mode)) {
+        if (mode >= COARSE_GAIN_INNOVATION_JOINT) {
+            frame->second = search_joint_innovation(books + 1, mode, target, weights);
+        } else {
+            const struct shape_factorization factors = innovation_factors(books + 1, frame, mode);
+            float error;
+            frame->second = search_shape_factors(&factors, target, weights, &error);
+        }
+        return;
+    }
+#endif
+#ifdef BLOCK_FACTORED_SHAPE
+    if (factored_shape_active(frame, mode)) {
+        struct MBEST_LIST entry = {.error = INFINITY};
+        struct MBEST best = {.entries = 1, .list = &entry};
+        int index[MBEST_STAGES] = {0};
+        search_factored_shape(books + 1, frame, mode, target, weights, &best, index);
+        frame->second = entry.index[0];
+        return;
+    }
+#endif
     frame->second = nearest(books[1].cb, books[1].m, target, weights, SHAPE_DIM);
+}
+
+static void add_following_voiced_shape(struct frame *frame, const struct frame *following, enum Allocation mode)
+{
+    if (mode != COARSE_GAIN_PACKET_PREDICT_UNVOICED || !frame->voiced || !packet_prediction_eligible(following))
+        return;
+    const struct spectral_codebook *book = shape_books(frame, mode);
+    const struct spectral_codebook *next_book = shape_books(following, mode);
+    float current_shape[SHAPE_DIM], next_shape[SHAPE_DIM], difference[GRID];
+    const float *current = coarse_codeword(book, frame->first, current_shape);
+    const float *next = coarse_codeword(next_book, following->first, next_shape);
+    float variance = 0.0f, center = 0.0f;
+    for (int k = 0; k < GRID; ++k) {
+        difference[k] = 1.25f * next[k] - current[GRID + k];
+        center += difference[k];
+        variance += difference[k] * difference[k];
+    }
+    center /= GRID;
+    variance = variance / GRID - center * center;
+    if (variance >= 48.0f)
+        return;
+    const float correction = 0.17f * limit_spectrum((48.0f - variance) / 40.0f, 0.0f, 1.0f);
+    if (frame->innovation_scale <= 0.0f) {
+        memset(frame->spectrum_prediction, 0, sizeof frame->spectrum_prediction);
+        frame->innovation_scale = 1.0f;
+    }
+    for (int k = 0; k < GRID; ++k) {
+        const float delta = correction * limit_spectrum(difference[k] - center, -7.0f, 7.0f);
+        frame->spectrum_prediction[k] += 0.26f * delta;
+        frame->spectrum_prediction[GRID + k] += delta;
+    }
 }
 
 static void apply_packet_spectrum_prediction(struct frame frames[FRAMES], enum Allocation mode, float *weights)
 {
     if (!packet_spectrum_prediction(mode))
         return;
-    for (int i = 1; i < FRAMES; i++)
-        apply_frame_spectrum_prediction(frames + i, mode, weights);
+    for (int i = 0; i < FRAMES; ++i) {
+        if (i)
+            apply_frame_spectrum_prediction(frames + i, mode, weights);
+        if (i + 1 < FRAMES)
+            add_following_voiced_shape(frames + i, frames + i + 1, mode);
+    }
 }
 
 #ifdef BLOCK_PREDICTION_SEARCH_DEPTH

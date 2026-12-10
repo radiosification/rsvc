@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-3.0-or-later */
+/* SPDX-License-Identifier: GPL-3.0-only */
 /* The split-stage quantizer uses three full-vector stages from the
  * trained Codec2 3200 LPC12 codebooks. */
 #pragma once

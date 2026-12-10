@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-3.0-or-later */
+/* SPDX-License-Identifier: GPL-3.0-only */
 #ifndef RSVC1200_NPP_H
 #define RSVC1200_NPP_H
 

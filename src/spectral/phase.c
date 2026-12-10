@@ -137,8 +137,8 @@ void rsvc_spectral_phase_synth_zero_order(
     MODEL *model,
     float *ex_phase,            /* excitation phase of fundamental        */
     COMP   H[],                 /* L synthesis filter freq domain samples */
-    uint32_t *random
-
+    uint32_t *random,
+    float periodic_limit
 )
 {
     int   m;
@@ -161,7 +161,7 @@ void rsvc_spectral_phase_synth_zero_order(
 
         /* generate excitation */
 
-        if (model->voiced) {
+        if (model->voiced && m * model->Wo < periodic_limit) {
 	    float phi_m = 0;
 	    float Fs = 8000.0;
 	    float t0m = 0.0;
@@ -224,7 +224,7 @@ void rsvc_spectral_phase_synth_zero_order(
 
 void rsvc_spectral_mag_to_phase(float phase[],             /* Nfft/2+1 output phase samples in radians       */
                   float Gdbfk[],             /* Nfft/2+1 postive freq amplitudes samples in dB */
-                  int Nfft,
+                  int Nfft, 
                   rsvc_float_fft_cfg fft_fwd_cfg,
                   rsvc_float_fft_cfg fft_inv_cfg
                   )
@@ -270,12 +270,12 @@ void rsvc_spectral_mag_to_phase(float phase[],             /* Nfft/2+1 output ph
     /*  The maths says we are meant to be using log(x), not 20*log10(x),
         so we need to scale the phase to account for this:
         log(x) = 20*log10(x)/scale */
-
+                          
     float scale = (20.0/logf(10.0));
-
+    
     for(i=0; i<Ns; i++) {
         phase[i] = Cf[i].imag/scale;
     }
 
-
+    
 }

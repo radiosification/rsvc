@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-3.0-or-later */
+/* SPDX-License-Identifier: GPL-3.0-only */
 /* High product bits using only 32-bit multiplies. CK803S's generic 64-bit
  * runtime also computes cross terms for two full 64-bit inputs. */
 #pragma once

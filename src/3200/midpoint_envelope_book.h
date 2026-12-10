@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-3.0-or-later */
+/* SPDX-License-Identifier: GPL-3.0-only */
 /* Weighted vector quantizer trained on speaker-disjoint clean speech. Index zero is neutral. */
 #pragma once
 

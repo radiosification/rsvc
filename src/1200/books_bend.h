@@ -1,6 +1,5 @@
-/* SPDX-License-Identifier: GPL-3.0-or-later */
-/* Pitch ratios and LPC codebooks for spectral bending. */
-static const uint16_t v8_pitch_ratios[8] = {23444, 28674, 30785, 31946, 32768, 33917, 36374, 45228};
+/* SPDX-License-Identifier: GPL-3.0-only */
+/* Trained LPC endpoint and bend codebooks. */
 static const int16_t bend_endpoint_books[2][2][2][lpc_entries][spectral_order] = {
     {
         {

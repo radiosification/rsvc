@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-3.0-or-later */
+/* SPDX-License-Identifier: GPL-3.0-only */
 #pragma once
 
 #include <stdint.h>
@@ -27,7 +27,12 @@ static inline unsigned lpc12_weighted_term(int32_t difference, unsigned weight)
   * bound the difference between the target and a trial entry to 72960.
   * Divide by eight before squaring so 12 terms weighted by at most four
   * still fit in uint32_t. */
+#ifdef RSVC1200_KERNELS
+ /* Truncate negative differences toward zero without a branch. */
+ const int32_t delta = (difference + ((difference >> 31) & 7)) >> 3;
+#else
  const int32_t delta = difference / 8;
+#endif
  return (unsigned)(delta * delta) << weight;
 }
 

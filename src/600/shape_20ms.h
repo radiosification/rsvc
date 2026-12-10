@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-only */
 #ifndef SHAPE_20MS_H
 #define SHAPE_20MS_H
 

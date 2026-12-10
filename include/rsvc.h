@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-3.0-or-later */
+/* SPDX-License-Identifier: GPL-3.0-only */
 #ifndef RSVC_H
 #define RSVC_H
 
@@ -74,9 +74,8 @@ typedef struct {
     rsvc_harmonic_phase periodic_phase[81];
     uint32_t envelope_key[12];
     int32_t envelope_re[129],envelope_im[129],envelope_power[257];
-    int32_t envelope_gain, tilt_lpc[13],tilt_target;
-    int32_t tilt_previous, tilt_input, tilt_noise_floor;
-    bool envelope_valid, tilt_valid;
+    int32_t envelope_gain;
+    bool envelope_valid;
     int32_t previous_endpoint[12];
     rsvc_pitch_glide previous_glide;
     uint32_t last_low_voiced_wo;
@@ -140,7 +139,6 @@ void rsvc600_encode(rsvc600_encoder *state, uint8_t *packet, const int16_t *pcm)
 /* Returns false on a malformed packet. */
 bool rsvc600_decode(rsvc600_decoder *state, int16_t *pcm, const uint8_t *packet);
 #endif
-
 
 #ifdef __cplusplus
 }

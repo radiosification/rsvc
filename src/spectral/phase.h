@@ -36,7 +36,7 @@
 #include "comp.h"
 
 void rsvc_spectral_phase_synth_zero_order(int n_samp, MODEL *model, float *ex_phase, COMP filter_phase[],
-                           uint32_t *random);
+                           uint32_t *random, float periodic_limit);
 
 void rsvc_spectral_mag_to_phase(float phase[], float Gdbfk[], int Nfft, rsvc_float_fft_cfg fwd_cfg, rsvc_float_fft_cfg inv_cfg);
 

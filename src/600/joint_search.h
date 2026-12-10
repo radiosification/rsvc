@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-3.0-or-later */
+/* SPDX-License-Identifier: GPL-3.0-only */
 #pragma once
 
 /* Search the shortlisted coarse vectors with the jointly fitted fine books. */
@@ -84,5 +84,32 @@ static void choose_learned_joint(struct frame frames[FRAMES], enum Allocation mo
         frame->second = best_fine;
         frame->base_error = best_error;
         joint_prediction(frame, i, mode);
+    }
+}
+
+static void refine_with_following_shape(struct frame frames[FRAMES], enum Allocation mode,
+                                        const float *frequencies, const float *weights)
+{
+    for (int i = 0; i < FRAMES; ++i) {
+        struct frame *frame = frames + i;
+        if (!frame->voiced)
+            continue;
+        joint_prediction(frame, i, mode);
+        if (i + 1 < FRAMES)
+            add_following_voiced_shape(frame, frame + 1, mode);
+        const struct spectral_codebook *book = shape_books(frame, mode);
+        const int16_t *fine = learned_fine_books[learned_fine_bank(frame)];
+        float target[SHAPE_DIM], metric[3][GRID];
+        packet_fine_target(frame, book, target);
+        learned_fine_weights(frame, frequencies, weights, metric);
+        float best = INFINITY;
+        for (int row = 0; row < book[1].m; ++row) {
+            const float error = learned_fine_error(fine + row * SHAPE_DIM, target, metric);
+            if (error < best) {
+                best = error;
+                frame->second = row;
+            }
+        }
+        frame->base_error = best;
     }
 }

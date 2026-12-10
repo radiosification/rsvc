@@ -49,14 +49,14 @@ void rsvc_spectral_interp_para(float y[], float xp[], float yp[], int np, float 
 
         while ((xp[k+1] < xi) && (k < (np-3)))
             k++;
-
+    
         x1 = xp[k]; y1 = yp[k]; x2 = xp[k+1]; y2 = yp[k+1]; x3 = xp[k+2]; y3 = yp[k+2];
 
         //printf("k: %d np: %d i: %d xi: %f x1: %f y1: %f\n", k, np, i, xi, x1, y1);
 
         a = ((y3-y2)/(x3-x2)-(y2-y1)/(x2-x1))/(x3-x1);
         b = ((y3-y2)/(x3-x2)*(x2-x1)+(y2-y1)/(x2-x1)*(x3-x2))/(x3-x1);
-
+  
         y[i] = a*(xi-x2)*(xi-x2) + b*(xi-x2) + y2;
     }
 }
@@ -95,7 +95,7 @@ void rsvc_spectral_resample_const_rate_f(C2CONST *c2const, MODEL *model, float r
         rate_L_sample_freqs_kHz[m] = m*model->Wo*(c2const->Fs/2000.0)/M_PI;
         //printf("m: %d AmdB: %f AmdB_peak: %f  sf: %f\n", m, AmdB[m], AmdB_peak, rate_L_sample_freqs_kHz[m]);
     }
-
+    
     /* clip between peak and peak -50dB, to reduce dynamic range */
 
     for(m=1; m<=model->L; m++) {
@@ -104,7 +104,7 @@ void rsvc_spectral_resample_const_rate_f(C2CONST *c2const, MODEL *model, float r
         }
     }
 
-    rsvc_spectral_interp_para(rate_K_vec, &rate_L_sample_freqs_kHz[1], &AmdB[1], model->L, rate_K_sample_freqs_kHz, K);
+    rsvc_spectral_interp_para(rate_K_vec, &rate_L_sample_freqs_kHz[1], &AmdB[1], model->L, rate_K_sample_freqs_kHz, K);    
 }
 
 void rsvc_spectral_post_filter_newamp1(float vec[], float sample_freq_kHz[], int K, float pf_gain)
@@ -117,7 +117,7 @@ void rsvc_spectral_post_filter_newamp1(float vec[], float sample_freq_kHz[], int
       affects energy of frame so we measure energy before and after
       and normalise.
     */
-
+    
     float pre[K];
     float e_before = 0.0;
     float e_after = 0.0;
@@ -131,7 +131,7 @@ void rsvc_spectral_post_filter_newamp1(float vec[], float sample_freq_kHz[], int
 
     float gain = e_after/e_before;
     float gaindB = 10*log10f(gain);
-
+  
     for(k=0; k<K; k++) {
         vec[k] -= gaindB;
         vec[k] -= pre[k];
@@ -190,7 +190,7 @@ void rsvc_spectral_resample_rate_L(C2CONST *c2const, MODEL *model, float rate_K_
 
    for(k=0; k<K; k++) {
        rate_K_vec_term[k+1] = rate_K_vec[k];
-       rate_K_sample_freqs_kHz_term[k+1] = rate_K_sample_freqs_kHz[k];
+       rate_K_sample_freqs_kHz_term[k+1] = rate_K_sample_freqs_kHz[k];  
        //printf("k: %d f: %f rate_K: %f\n", k, rate_K_sample_freqs_kHz[k], rate_K_vec[k]);
    }
 
@@ -198,7 +198,7 @@ void rsvc_spectral_resample_rate_L(C2CONST *c2const, MODEL *model, float rate_K_
        rate_L_sample_freqs_kHz[m] = m*model->Wo*(c2const->Fs/2000.0)/M_PI;
    }
 
-   rsvc_spectral_interp_para(&AmdB[1], rate_K_sample_freqs_kHz_term, rate_K_vec_term, K+2, &rate_L_sample_freqs_kHz[1], model->L);
+   rsvc_spectral_interp_para(&AmdB[1], rate_K_sample_freqs_kHz_term, rate_K_vec_term, K+2, &rate_L_sample_freqs_kHz[1], model->L);    
    for(m=1; m<=model->L; m++) {
        model->A[m] = POW10F(AmdB[m]/20.0);
        // printf("m: %d f: %f AdB: %f A: %f\n", m, rate_L_sample_freqs_kHz[m], AmdB[m], model->A[m]);
@@ -215,9 +215,9 @@ void rsvc_spectral_determine_phase(C2CONST *c2const, COMP H[], MODEL *model, int
     for(m=1; m<=model->L; m++) {
         assert(model->A[m] != 0.0);
         AmdB[m] = 20.0*log10f(model->A[m]);
-        rate_L_sample_freqs_kHz[m] = (float)m*model->Wo*(c2const->Fs/2000.0)/M_PI;
+        rate_L_sample_freqs_kHz[m] = (float)m*model->Wo*(c2const->Fs/2000.0)/M_PI;        
     }
-
+    
     for(i=0; i<Ns; i++) {
         sample_freqs_kHz[i] = (c2const->Fs/1000.0)*(float)i/Nfft;
     }
