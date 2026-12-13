@@ -38,23 +38,32 @@ RSVC_PITCH_API void rsvc_pitch_advance(rsvc_pitch_state *s,const int16_t speech[
 #endif
  memmove(s->speech,s->speech+80,240*sizeof *s->speech);
  memcpy(s->speech+240,speech,80*sizeof *speech);
- for(unsigned i=240;i<320;i++) {  int32_t x=(int32_t)s->speech[i]*s->speech[i];
-  int32_t y=rsvc_clamp32((int64_t)x-s->memx+(int32_t)m17_smul_shift(s->memy,1020054733,30));
-  s->memx=x;s->memy=y;s->square[i]=y==INT32_MAX?y:y+1;
+ enum { decimator_history=rsvc_pitch_fir_taps-1 };
+ _Static_assert(sizeof s->square/sizeof s->square[0]==80+decimator_history,
+                "Pitch decimator storage must fit the history and one hop");
+ int32_t *input=s->square+decimator_history;
+ for(unsigned i=0;i<80;i++) {
+  const int32_t x=(int32_t)s->speech[240+i]*s->speech[240+i];
+  /* The feedback is the difference between input power and its
+   * smoothed value, both in [0, 2^30]. The decayed feedback and
+   * the new power difference therefore add within signed 32 bits. */
+  const int32_t feedback=(int32_t)m17_smul_shift(s->memy,1020054733,30);
+  const int32_t y=x-s->memx+feedback;
+  s->memx=x;s->memy=y;input[i]=y+1;
  }
  memmove(s->filtered,s->filtered+16,48*sizeof(int32_t));
  for(unsigned i=0;i<16;i++)
-  s->filtered[48+i]=rsvc_pitch_decimator(s->square+240+5*i);
- memmove(s->square,s->square+80,240*sizeof(int32_t));
+  s->filtered[48+i]=rsvc_pitch_decimator(input+5*i);
+ memmove(s->square,s->square+80,decimator_history*sizeof *s->square);
 }
+/* OR-ing the magnitudes preserves the highest set bit for normalization. */
 static unsigned pitch_estimate(rsvc_pitch_state *s) {
  int32_t *input=s->input,*re=s->re,*im=s->im;uint32_t *power=s->power;
  for(unsigned i=0;i<64;i++)input[i]=rsvc_mul_q15(s->filtered[i],c2_nlp_window[i]);
  rsvc_fft64(input,re,im);
  uint32_t peak=1;for(unsigned i=0;i<257;i++){
   uint32_t a=re[i]<0?0u-(uint32_t)re[i]:(uint32_t)re[i],b=im[i]<0?0u-(uint32_t)im[i]:(uint32_t)im[i];
-  if(a>peak)peak=a;
-  if(b>peak)peak=b;
+  peak|=a|b;
  }
  int down=20-__builtin_clz(peak);if(down<0)down=0;
  /* The main peak search reads bins 16 through 128. Subharmonics may
@@ -65,7 +74,9 @@ static unsigned pitch_estimate(rsvc_pitch_state *s) {
  unsigned candidate=best;
  for(unsigned multiple=2;best/multiple>=16;multiple++) {
   unsigned b=best/multiple,lo=b*4/5,hi=b*6/5;if(lo<16)lo=16;
-  uint32_t threshold=(uint32_t)((uint64_t)maximum*3/((s->previous_bin>lo&&s->previous_bin<hi)?20:10));
+  /* Each normalized FFT component has magnitude at most 4096.
+   * Tripling the sum of their squares fits in 32 bits. */
+  const uint32_t threshold=maximum*3u/((s->previous_bin>lo&&s->previous_bin<hi)?20u:10u);
   unsigned at=lo;uint32_t max=0;
   for(unsigned i=lo;i<=hi;i++)if(power[i]>max){max=power[i];at=i;}
   if(max>threshold&&at>0&&at<256&&max>power[at-1]&&max>power[at+1])candidate=at;
@@ -159,29 +170,57 @@ static uint32_t harmonic_fit_error(const rsvc_pitch_state *s,const int16_t *wind
  return error;
 }
 
+#if defined(RSVC_RATE) && RSVC_RATE == 3200
+
+/* The 320-word octave buffer uses the beginning of the FFT input array.
+ * Use the following 129 words for cumulative power every two bins.
+ * Prefix arithmetic wraps in uint32_t. Each requested range fits in one word. */
+static inline uint32_t fft_band_power(const rsvc_pitch_state *s,unsigned first,unsigned end)
+{
+ if(end<=first)return 0;
+ const uint32_t *power=s->power;
+ const uint32_t *even_sum=(const uint32_t *)(s->input+320);
+ const uint32_t last=even_sum[end>>1]+(end&1u)*power[end&~1u];
+ const uint32_t begin=even_sum[first>>1]+(first&1u)*power[first&~1u];
+ return last-begin;
+}
+
+#else
+static inline uint32_t fft_band_power(const rsvc_pitch_state *s,unsigned first,unsigned end)
+{
+ uint32_t sum=0;
+ for(unsigned k=first;k<end;k++)sum+=s->power[k];
+ return sum;
+}
+#endif
+
+static unsigned voicing_edge(unsigned harmonics,unsigned step)
+{
+ const unsigned bin=((2*harmonics+1)*step+65536)>>17;
+ return bin>256?256:bin;
+}
+
 static int voicing(rsvc_pitch_state *s,unsigned period) {
  const int16_t *window=pitch_window_spectrum(s);
- const uint32_t *power=s->power;
  unsigned step=bin_step(period),L=period/512;
  if(L>80)L=80;
  /* Same 0.95*pi guard used by the Codec2 analysis model. */
  if(L*51200>=period*95)L--;
- uint64_t low=1,high=1,signal=1,error=1;
- /* Adjacent harmonics share a boundary. L and step come from the same
-  * period, keeping the Q17 bin boundaries below 2^26. */
- unsigned edge=step+65536;
- for(unsigned m=1;m<=L;m++) {
-  const unsigned am=edge>>17;
-  edge+=2*step;
-  unsigned bm=edge>>17;
-  if(bm>256)bm=256;
-  uint32_t energy=0;
-  for(unsigned k=am;k<bm;k++)energy+=power[k];
-  if(m<=L/2){low+=energy;if(m<=L/4)signal+=energy;}
-  if(m>=L/2)high+=energy;
- }
+ /* The low and high regions share the middle harmonic. Each power
+  * range uses at most 127 bounded FFT bins before widening to 64 bits. */
+ const unsigned half=L/2;
+ const unsigned quarter_end=voicing_edge(L/4,step);
+ const unsigned middle_start=voicing_edge(half-1,step);
+ const unsigned middle_end=voicing_edge(half,step);
+ const unsigned end=voicing_edge(L,step);
+ const unsigned split=middle_end+(end-middle_end)/2;
+ const uint64_t signal=1u+fft_band_power(s,voicing_edge(0,step),quarter_end);
+ const uint64_t middle=fft_band_power(s,middle_start,middle_end);
+ const uint64_t low=signal+fft_band_power(s,quarter_end,middle_start)+middle;
+ const uint64_t high=1u+middle+fft_band_power(s,middle_end,split)+fft_band_power(s,split,end);
+ uint64_t error=1;
  /* The first quarter of the harmonics stays below bin 77. */
- edge=step+131071;
+ unsigned edge=step+131071;
  s->fit_period=period;
  for(unsigned m=1;m<=L/4;m++) {
   const unsigned al=edge>>17;
@@ -568,9 +607,26 @@ RSVC_PITCH_API M17_TX_HOT rsvc_pitch_estimate rsvc_pitch_analyze(rsvc_pitch_stat
  }
  rsvc_fft(input,re,im);
  uint32_t peak=1;for(unsigned j=0;j<257;j++){
-  uint32_t a=re[j]<0?0u-(uint32_t)re[j]:(uint32_t)re[j],b=im[j]<0?0u-(uint32_t)im[j]:(uint32_t)im[j];if(a>peak)peak=a;if(b>peak)peak=b;}
+  uint32_t a=re[j]<0?0u-(uint32_t)re[j]:(uint32_t)re[j],b=im[j]<0?0u-(uint32_t)im[j]:(uint32_t)im[j];peak|=a|b;}
  int shift=20-__builtin_clz(peak);if(shift<0)shift=0;
+#if defined(RSVC_RATE) && RSVC_RATE == 3200
+ uint32_t *even_sum=(uint32_t *)(s->input+320);
+ uint32_t cumulative=0;
+ even_sum[0]=0;
+ for(unsigned j=0;j<256;j+=2) {
+  const int32_t ar=re[j]>>shift,ai=im[j]>>shift,br=re[j+1]>>shift,bi=im[j+1]>>shift;
+  re[j]=ar;im[j]=ai;re[j+1]=br;im[j+1]=bi;
+  const uint32_t first=(uint32_t)(ar*ar+ai*ai);
+  const uint32_t second=(uint32_t)(br*br+bi*bi);
+  power[j]=first;power[j+1]=second;
+  cumulative+=first+second;
+  even_sum[j/2+1]=cumulative;
+ }
+ re[256]>>=shift;im[256]>>=shift;
+ power[256]=(uint32_t)(re[256]*re[256]+im[256]*im[256]);
+#else
  for(unsigned j=0;j<257;j++){re[j]>>=shift;im[j]>>=shift;power[j]=(uint32_t)(re[j]*re[j]+im[j]*im[j]);}
+#endif
  unsigned period=refine_pitch(power,initial);
  *voiced=voicing(s,period);
 #ifdef RSVC1200_KERNELS
@@ -681,7 +737,15 @@ RSVC_PITCH_API M17_TX_HOT unsigned rsvc_pitch_band_mask(const rsvc_pitch_state *
  const unsigned tolerance=s->pitch_tolerance_q16;
  unsigned L=period/512;
  if(L*51200>=period*95)L--;
+#if defined(RSVC_RATE) && RSVC_RATE == 3200
+ /* A band spans at most 64 bins plus the two edge harmonics. At most
+  * 92 bins with normalized components bounded by 4096 fit in a word.
+  * The template projection can add only the fixed-point rounding error
+  * to the residual's norm, which remains within the same word. */
+ uint32_t signal[voicing_bands]={0}, error[voicing_bands]={0};
+#else
  uint64_t signal[voicing_bands]={0}, error[voicing_bands]={0};
+#endif
  for(unsigned m=1;m<=L;m++) {
   const unsigned center=m*step;
   const unsigned band=voicing_band(center<<7);
@@ -691,8 +755,7 @@ RSVC_PITCH_API M17_TX_HOT unsigned rsvc_pitch_band_mask(const rsvc_pitch_state *
   unsigned end=(center+step/2+65535)>>16;
   if(end>256)end=256;
   const int offset=(int)((256u<<16)-center+32768)>>16;
-  uint32_t energy=0;
-  for(unsigned k=first;k<end;k++)energy+=s->power[k];
+  const uint32_t energy=fft_band_power(s,first,end);
   signal[band]+=energy;
   /* A voiced check already evaluated the nominal fit for the first
    * quarter. Its right edge is one bin later if the half-bin calculation
@@ -717,16 +780,27 @@ RSVC_PITCH_API M17_TX_HOT unsigned rsvc_pitch_band_mask(const rsvc_pitch_state *
   error[band]+=best;
  }
  /* Allow up to 25% unexplained energy in each band. */
- enum { error_weight = 4, signal_weight = 1 };
  unsigned mask=0;
- for(unsigned band=0;band<voicing_bands;band++)
-  if(error[band]*error_weight<signal[band]*signal_weight)mask|=1u<<band;
+ for(unsigned band=0;band<voicing_bands;band++) {
+#if defined(RSVC_RATE) && RSVC_RATE == 3200
+  /* A strict comparison against a fraction rounds its limit up. */
+  if(error[band]<(signal[band]+3u)/4u)mask|=1u<<band;
+#else
+  if(error[band]*4u<signal[band])mask|=1u<<band;
+#endif
+ }
 #ifndef RSVC1200_KERNELS
  /* Allow up to 31.25% unexplained energy in the upper bands when
   * the low band supports a stable high fundamental. */
  if((mask&1u) && period<=48*256 && s->pitch_tolerance_q16<=1450) {
-  for(unsigned band=1;band<voicing_bands;band++)
-   if(error[band]*16<signal[band]*5)mask|=1u<<band;
+  for(unsigned band=1;band<voicing_bands;band++) {
+#if defined(RSVC_RATE) && RSVC_RATE == 3200
+   const uint32_t threshold=(signal[band]>>4)*5u+((signal[band]&15u)*5u+15u)/16u;
+   if(error[band]<threshold)mask|=1u<<band;
+#else
+   if(error[band]*16u<signal[band]*5u)mask|=1u<<band;
+#endif
+  }
  }
 #endif
  if(!(mask&1u) && octave_low_band_voiced(s->input,period,signal[0],error[0]))

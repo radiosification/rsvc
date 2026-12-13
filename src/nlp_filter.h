@@ -23,16 +23,27 @@ static inline int32_t rsvc_pitch_decimator(const int32_t *newest)
 #define RSVC_PITCH_Q30(value) ((int32_t)((value) * 1073741824.0 + ((value) < 0 ? -0.5 : 0.5))),
     static const int32_t coefficients[] = { RSVC_PITCH_FIR(RSVC_PITCH_Q30) };
 #undef RSVC_PITCH_Q30
-    int32_t recent = 0, older = 0;
-    /* Each half has an absolute coefficient sum below one in Q30. */
+    int32_t accumulated = 0;
     for (int tap = 0; tap < rsvc_pitch_fir_taps / 2; tap++) {
         const int32_t coefficient = coefficients[tap];
-        recent += (int32_t)m17_smul_shift(newest[-tap], coefficient, 30);
-        older += (int32_t)m17_smul_shift(newest[tap + 1 - rsvc_pitch_fir_taps], coefficient, 30);
-    }
+        const int32_t recent = newest[-tap], older = newest[tap + 1 - rsvc_pitch_fir_taps];
+        int32_t combined;
+        if (__builtin_add_overflow(recent, older, &combined)) {
+            accumulated += (int32_t)m17_smul_shift(recent, coefficient, 30)
+                         + (int32_t)m17_smul_shift(older, coefficient, 30);
+            continue;
+        }
 
-    const int64_t result = (int64_t)recent + older;
-    return result > INT32_MAX ? INT32_MAX : result < INT32_MIN ? INT32_MIN : (int32_t)result;
+        /* The sum of two floors is the floor of the combined product,
+         * less the carry out of the two Q30 remainders. */
+        const uint32_t recent_low = ((uint32_t)recent * (uint32_t)coefficient) & ((1u << 30) - 1u);
+        const uint32_t older_low = ((uint32_t)older * (uint32_t)coefficient) & ((1u << 30) - 1u);
+        const int32_t carry = (int32_t)((recent_low + older_low) >> 30);
+        accumulated += (int32_t)m17_smul_shift(combined, coefficient, 30) - carry;
+    }
+    /* The input is bounded by the square of a 16-bit PCM sample plus one.
+     * The full filter's absolute coefficient sum is below 1.8. */
+    return accumulated;
 }
 
 #undef RSVC_PITCH_FIR

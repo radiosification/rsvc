@@ -25,6 +25,10 @@
 #include "noise_suppression.h"
 #endif
 
+#if !defined(RSVC1200_KERNELS) && (!defined(RSVC_RATE) || RSVC_RATE == 3200)
+#define RSVC_SPARSE_LPC
+#endif
+
 enum { synthesis_q = 20, postfilter_divisor = 5, noise_grid_hold_halves = 2 };
 enum { noise_grid_wo = 26843546u, noise_grid_harmonics = 0x80000000u / noise_grid_wo };
 
@@ -92,19 +96,41 @@ static inline int32_t spectrum_midpoint(int32_t previous,int32_t current)
  return floor+((previous>current)&(different&1));
 }
 
-static void spectrum(const int32_t ak[spectral_order+1],int32_t re[129],int32_t im[129],int32_t power[256]) {
+/* OR-ing the magnitudes preserves the highest set bit for normalization. */
+static void spectrum(const int32_t ak[spectral_order+1],int32_t re[129],int32_t im[129],int32_t power[256]
+#ifdef RSVC_SPARSE_LPC
+                     , bool use_fft
+#endif
+                     ) {
  uint32_t peak=1;int32_t q[spectral_order+1];
- for(unsigned j=0;j<=spectral_order;j++){uint32_t a=ak[j]<0?0u-(uint32_t)ak[j]:(uint32_t)ak[j];if(a>peak)peak=a;}
+ for(unsigned j=0;j<=spectral_order;j++){uint32_t a=ak[j]<0?0u-(uint32_t)ak[j]:(uint32_t)ak[j];peak|=a;}
  int shift=8-__builtin_clz(peak); /* largest coefficient in [2^23,2^24). */
  for(unsigned j=0;j<=spectral_order;j++)q[j]=shift>=0?ak[j]>>shift:(int32_t)((uint32_t)ak[j]<<-shift);
  /* Keep only the evaluated bins. Synthesis interpolates a complex
   * response at an odd bin if a harmonic actually uses it. */
+#ifdef RSVC_SPARSE_LPC
+ int32_t local_re[129], local_im[129];
+ int32_t *grid_re = re ? re : local_re;
+ int32_t *grid_im = im ? im : local_im;
+ if (use_fft) rsvc_lpc_response_grid(q, grid_re, grid_im);
+#endif
  const unsigned bins=re?257:256;
  for(unsigned k=0;k<bins;k+=2) {
-  int32_t r,i;rsvc_lpc_response(q,k,&r,&i);
+  int32_t r,i;
+#ifdef RSVC_SPARSE_LPC
+  if (use_fft) {
+   r = grid_re[k / 2];
+   i = grid_im[k / 2];
+  } else
+#endif
+#if !defined(RSVC1200_KERNELS) && (!defined(RSVC_RATE) || RSVC_RATE == 2400)
+  if(!re)rsvc_lpc_response_expanded(q,k,&r,&i);
+  else
+#endif
+   rsvc_lpc_response(q,k,&r,&i);
   if(k<256){
    uint32_t a=r<0?0u-(uint32_t)r:(uint32_t)r,b=i<0?0u-(uint32_t)i:(uint32_t)i;
-   uint32_t max=a>b?a:b;int down=max?17-__builtin_clz(max):0;if(down<0)down=0;
+   const uint32_t peak=a|b;int down=peak?17-__builtin_clz(peak):0;if(down<0)down=0;
    a>>=down;b>>=down;
    int32_t p=log2q(a*a+b*b)+2*(down+shift-synthesis_q)*65536;
    power[k]=logadd(p,-1306235); /* log2(1e-6) floor from Codec2. */
@@ -122,7 +148,21 @@ static uint32_t envelope_at_edge(const int32_t power[257],uint32_t edge)
  return sum;
 }
 
-static void sample_envelope(const int32_t power[257],uint32_t wo,int L,int32_t gain,int32_t amp[81])
+static inline bool decoder_is_3200(const rsvc_decoder *s)
+{
+#ifdef RSVC1200_KERNELS
+ (void)s;
+ return false;
+#elif defined(RSVC_RATE)
+ (void)s;
+ return RSVC_RATE == 3200;
+#else
+ return s->mode3200;
+#endif
+}
+
+static void sample_envelope(const int32_t power[257],uint32_t wo,int L,int32_t gain,int32_t amp[81],
+                            bool narrow,bool center_weighted)
 {
  /* Adjacent harmonics share an edge. Subtracting cumulative power at
   * the two edges retains the separate rounding of their fractions. */
@@ -132,16 +172,28 @@ static void sample_envelope(const int32_t power[257],uint32_t wo,int L,int32_t g
   edge+=wo;
   const uint32_t next=envelope_at_edge(power,edge);
   uint32_t sum=next-previous;
-#ifdef RSVC1200_KERNELS
   /* Narrow the LPC envelope measurement at widely spaced harmonics. */
   const uint32_t minimum_pitch=((UINT64_C(157)<<32)+RSVC_SAMPLE_RATE/2)/RSVC_SAMPLE_RATE;
   const uint32_t upper_edge=((UINT64_C(1700)<<32)+RSVC_SAMPLE_RATE/2)/RSVC_SAMPLE_RATE;
-  if(wo>=minimum_pitch && edge<upper_edge) {
+  const uint32_t weighting_pitch=((UINT64_C(145)<<32)+RSVC_SAMPLE_RATE/2)/RSVC_SAMPLE_RATE;
+  if(center_weighted && wo>=weighting_pitch && edge<upper_edge) {
+   /* Blend a measurement from the center half of the harmonic band
+    * with its full-band power. Preserve the original weighting at the edges. */
+   const uint32_t center=edge-wo/2,quarter=wo/4;
+   const uint32_t inner=envelope_at_edge(power,center+quarter)-envelope_at_edge(power,center-quarter);
+   const int32_t extra=(int32_t)(2u*inner)-(int32_t)sum;
+   int32_t weight=32;
+   /* Fade the center weighting over the first 32 Hz of pitch and last 250 Hz of analysis. */
+   const int32_t rise=(int32_t)((wo-weighting_pitch)>>19);
+   const int32_t fall=(int32_t)((upper_edge-edge)>>22);
+   if(weight>rise)weight=rise;
+   if(weight>fall)weight=fall;
+   sum=(uint32_t)(((int64_t)sum*128+(int64_t)weight*extra+64)>>7);
+  } else if(!center_weighted && narrow && wo>=minimum_pitch && edge<upper_edge) {
    const uint32_t center=edge-wo/2,quarter=wo/4;
    const uint32_t inner=envelope_at_edge(power,center+quarter)-envelope_at_edge(power,center-quarter);
    sum=(uint32_t)(((uint64_t)sum*84u+(uint64_t)inner*88u+64u)>>7);
   }
-#endif
   previous=next;
   amp[m]=sum?(int32_t)exp2q((log2q(sum)+gain)/2+8*65536):0;
   if(amp[m]>33554431)amp[m]=33554431;
@@ -190,10 +242,17 @@ static int32_t spectral_envelope(rsvc_decoder *s,int32_t ak[spectral_order+1],
  int32_t *pw=s->envelope_power;
  int32_t ag[spectral_order+1],a[256];
  for(unsigned j=0;j<=spectral_order;j++)ag[j]=ak[j]>>j;
+#ifdef RSVC_SPARSE_LPC
+ const bool use_fft = decoder_is_3200(s);
+ spectrum(ak, re, im, a, use_fft);
+ spectrum(ag, NULL, NULL, pw, use_fft);
+#else
  spectrum(ak,re,im,a);spectrum(ag,0,0,pw);
+#endif
 #ifndef RSVC1200_KERNELS
  /* Apply tilt before normalizing power and sampling the harmonics. */
- const int32_t tilt=-spectral_tilt(ak)/3;
+ const int32_t base_tilt=-spectral_tilt(ak);
+ const int32_t tilt=base_tilt<=200000?base_tilt/3:66666+(base_tilt-200000)/8;
 #endif
  int32_t maxinv=INT32_MIN,maxpw=INT32_MIN;
  for(unsigned k=0;k<256;k+=2) {
@@ -274,7 +333,11 @@ static void cumulative_envelope(rsvc_decoder *s,int32_t remove)
 
 static void amplitudes(rsvc_decoder *s,const uint32_t lsp[spectral_order],uint32_t wo,int L,int32_t energy,
                        int32_t re[129],int32_t im[129],int32_t amp[81],int32_t *noise_amp,
-                       uint32_t background_power_q12)
+                       uint32_t background_power_q12
+#if !defined(RSVC1200_KERNELS) && (!defined(RSVC_RATE) || RSVC_RATE == 3200)
+                       ,uint32_t periodic_pitch,int32_t *periodic_amp
+#endif
+                       )
 {
  int32_t *pw=s->envelope_power;
  bool same=s->envelope_valid;
@@ -302,9 +365,19 @@ static void amplitudes(rsvc_decoder *s,const uint32_t lsp[spectral_order],uint32
   s->envelope_remove=remove;
  }
 #endif
- sample_envelope(pw,wo,L,gain,amp);
+ const bool narrow=!decoder_is_3200(s);
+#ifdef RSVC1200_KERNELS
+ const bool center_weighted=false;
+#else
+ const bool center_weighted=!narrow;
+#endif
+ sample_envelope(pw,wo,L,gain,amp,narrow,center_weighted);
+#if !defined(RSVC1200_KERNELS) && (!defined(RSVC_RATE) || RSVC_RATE == 3200)
+ if(periodic_amp)
+  sample_envelope(pw,periodic_pitch,L,gain,periodic_amp,narrow,center_weighted);
+#endif
  if(noise_amp) {
-  sample_envelope(pw,noise_grid_wo,noise_grid_harmonics,gain,noise_amp);
+  sample_envelope(pw,noise_grid_wo,noise_grid_harmonics,gain,noise_amp,narrow,false);
   noise_amp[1]=mul(noise_amp[1],1049,15);
  }
 }
@@ -325,16 +398,17 @@ typedef struct {
  int32_t re,im;
 } periodic_harmonic;
 
-static uint32_t add_periodic(int32_t pcm[80],rsvc_pitch_glide glide,const int32_t cycle[512],int32_t mean) {
+static uint32_t add_periodic(int32_t pcm[80],rsvc_pitch_glide glide,const int32_t *cycle,int32_t mean,unsigned cycle_size) {
  /* Integrate a linear pitch ramp at sample midpoints. Keep 16 fractional
   * bits below the Q32 phase increment for the duration of the ramp. */
  int64_t rate=((int64_t)glide.end-glide.start)*65536/80;
  int64_t pitch=(int64_t)glide.start*65536+rate/2;
  uint64_t phase=(uint64_t)glide.phase<<16;
+ const unsigned shift=cycle_size==256?24:23;
  for(unsigned j=0;j<80;j++) {
   uint32_t position=(uint32_t)(phase>>16);
-  unsigned index=position>>23,frac=(position>>8)&32767u;
-  int32_t a=cycle[index],b=cycle[(index+1)&511u];
+  unsigned index=position>>shift,frac=(position>>(shift-15))&32767u;
+  int32_t a=cycle[index],b=cycle[(index+1)&(cycle_size-1)];
   /* Reserve headroom for the overlap-add before the PCM peak limiter. */
   int64_t mixed=(int64_t)pcm[j]+a+rsvc_mul_q15(b-a,(int32_t)frac)-mean;
   if(mixed>INT32_MAX/2)mixed=INT32_MAX/2;
@@ -346,33 +420,50 @@ static uint32_t add_periodic(int32_t pcm[80],rsvc_pitch_glide glide,const int32_
  return (uint32_t)(phase>>16);
 }
 
-static uint32_t synthesize_periodic(int32_t pcm[512],rsvc_pitch_glide left,rsvc_pitch_glide right,
+static uint32_t synthesize_periodic(rsvc_decoder *s,int32_t pcm[512],rsvc_pitch_glide left,rsvc_pitch_glide right,
                                     const periodic_harmonic harmonics[81],int count,
                                     int32_t r[257],int32_t i[257]) {
  /* One IFFT in harmonic-number space produces a single cycle. Read it
   * at the same pitch trajectory in both overlapping synthesis windows. */
+#if defined(RSVC_RATE) && RSVC_RATE == 3200
+ int32_t cycle[256];
+#else
  int32_t cycle[512];
+#endif
+ const unsigned cycle_size=decoder_is_3200(s)?256:512;
  uint32_t max_wo=left.start>left.end?left.start:left.end;
  if(right.start>max_wo)max_wo=right.start;
  if(right.end>max_wo)max_wo=right.end;
  r[0]=i[0]=0;
+#if !defined(RSVC1200_KERNELS) && (!defined(RSVC_RATE) || RSVC_RATE == 3200)
+ const bool shifted_taper=decoder_is_3200(s)&&right.start>=69793219u&&right.end>=69793219u;
+#endif
  unsigned last=0;
  uint32_t harmonic_wo=max_wo;
  for(int m=1;m<=count && harmonic_wo<0x80000000u;m++,harmonic_wo+=max_wo) {
   last=(unsigned)m;
   r[m]=harmonics[m].re;
   i[m]=harmonics[m].im;
-  /* Bandlimit for the fastest part of the glide. Taper the top 500 Hz
-   * to avoid abrupt harmonic dropouts at Nyquist. */
-  if(harmonic_wo>0x70000000u) {
-   int32_t weight=(int32_t)((0x80000000u-harmonic_wo)>>13);
+  /* Bandlimit for the fastest part of the glide and taper near Nyquist. */
+  int32_t weight=32768;
+#if !defined(RSVC1200_KERNELS) && (!defined(RSVC_RATE) || RSVC_RATE == 3200)
+  if(shifted_taper) {
+   if(harmonic_wo>0x70000000u) {
+    weight=(int32_t)(((0x80000000u-harmonic_wo)>>13));
+    weight+=rsvc_mul_q15(weight,32768-weight)/2;
+   }
+  } else
+#endif
+  if(harmonic_wo>0x70000000u)weight=(int32_t)((0x80000000u-harmonic_wo)>>13);
+  if(weight!=32768) {
    r[m]=rsvc_mul_q15(r[m],weight);
    i[m]=rsvc_mul_q15(i[m],weight);
   }
  }
- rsvc_ifft_harmonics(r,i,cycle,last);
+ if(cycle_size==256)rsvc_ifft_harmonics256(r,i,cycle,last);
+ else rsvc_ifft_harmonics(r,i,cycle,last);
  int64_t sum=0;
- for(unsigned j=0;j<512;j+=2) {
+ for(unsigned j=0;j<cycle_size;j+=2) {
   int32_t a=cycle[j],b=cycle[j+1];
   if(a>INT32_MAX/2)a=INT32_MAX/2;
   if(a<INT32_MIN/2)a=INT32_MIN/2;
@@ -384,14 +475,34 @@ static uint32_t synthesize_periodic(int32_t pcm[512],rsvc_pitch_glide left,rsvc_
   sum+=(a+b);
  }
  /* The integer IFFT rounds intermediate stages, even with bin zero clear. */
- int32_t mean=(int32_t)(sum/512);
- add_periodic(pcm+432,left,cycle,mean);
- return add_periodic(pcm,right,cycle,mean);
+ int32_t mean=(int32_t)(sum/(int32_t)cycle_size);
+ add_periodic(pcm+432,left,cycle,mean,cycle_size);
+ return add_periodic(pcm,right,cycle,mean,cycle_size);
 }
+
+#if !defined(RSVC1200_KERNELS) && (!defined(RSVC_RATE) || RSVC_RATE == 2400)
+static inline int32_t interpolate_lpc_component(int32_t left,int32_t right,unsigned fraction)
+{
+ const int32_t next=(int32_t)fraction,previous=32-next;
+ /* Interpolate the integer and fractional parts separately so two
+  * opposite-signed grid values need no wide difference or product. */
+ const int32_t integer=(left>>5)*previous+(right>>5)*next;
+ const int32_t remainder=(int32_t)((uint32_t)left&31u)*previous+
+                         (int32_t)((uint32_t)right&31u)*next;
+ return integer+(remainder>>5);
+}
+#endif
 
 static void synthesize(rsvc_decoder *s,int16_t *out,uint32_t start,uint32_t wo,int L,unsigned mask,
                        bool pitch_jump,bool delay_attack,const int32_t amp[81],const int32_t re[129],const int32_t im[129],
-                       const int32_t *noise_amp) {
+                       const int32_t *noise_amp
+#if !defined(RSVC1200_KERNELS) && (!defined(RSVC_RATE) || RSVC_RATE == 2400)
+                       ,uint32_t sample_pitch
+#endif
+#if !defined(RSVC1200_KERNELS) && (!defined(RSVC_RATE) || RSVC_RATE == 3200)
+                       ,const int32_t *periodic_amp
+#endif
+                       ) {
 #ifdef RSVC1200_KERNELS
  (void)delay_attack;
 #endif
@@ -402,10 +513,9 @@ static void synthesize(rsvc_decoder *s,int16_t *out,uint32_t start,uint32_t wo,i
  const int32_t *background_amp=noise_amp?noise_amp:amp;
  const int background_count=noise_amp?noise_grid_harmonics:L;
  const uint32_t clock_wo=noise_amp?noise_grid_wo:wo;
- uint32_t energy=1,maximum=1;
- for(int m=1;m<=background_count;m++)
-  if((uint32_t)background_amp[m]>maximum)maximum=(uint32_t)background_amp[m];
- int eshift=19-__builtin_clz(maximum);if(eshift<0)eshift=0;
+ uint32_t energy=1,amplitude_bits=1;
+ for(int m=1;m<=background_count;m++)amplitude_bits|=(uint32_t)background_amp[m];
+ int eshift=19-__builtin_clz(amplitude_bits);if(eshift<0)eshift=0;
  for(int m=1;m<=background_count;m++){uint32_t a=(uint32_t)background_amp[m]>>eshift;energy+=a*a;}
  /* Store the background estimate in log2 amplitude, Q16. */
  int32_t level=(log2q(energy)-log2q((uint32_t)background_count))/2+(eshift-8)*65536;
@@ -418,6 +528,15 @@ static void synthesize(rsvc_decoder *s,int16_t *out,uint32_t start,uint32_t wo,i
  const bool smooth_phase=epoch>1 && !pitch_jump && pitch_change<wo/8;
  rsvc_pitch_glide glide={s->phase,start,clock_wo};
  bool have_noise=false;
+#if !defined(RSVC1200_KERNELS) && (!defined(RSVC_RATE) || RSVC_RATE == 3200)
+ /* Reduce sharp upper harmonics during quiet bass tails. */
+ const bool quiet_bass=decoder_is_3200(s)&&(mask&1u)&&s->previous_half_voiced&&!pitch_jump&&!delay_attack&&
+                     wo<40265318u&&s->last_pcm_peak<1280u;
+ /* Extend the treble phase drift through the lower bands in quiet,
+  * continuing unvoiced 3200 speech to break audible 20 ms repeats. */
+ const bool extend_noise_drift=decoder_is_3200(s)&&!voiced&&!s->previous_half_voiced&&
+                               s->last_pcm_peak>=48u&&s->last_pcm_peak<8192u;
+#endif
  uint32_t frequency=0;
  for(int m=1;m<=L;m++) {
   frequency+=wo;
@@ -426,20 +545,54 @@ static void synthesize(rsvc_decoder *s,int16_t *out,uint32_t start,uint32_t wo,i
   int32_t harmonic=amp[m];
   const unsigned band = voicing_band(frequency);
   const bool periodic_band = (mask & (1u << band)) != 0;
-  const bool noise=!periodic_band || (uint32_t)harmonic<threshold;
+#ifdef RSVC1200_KERNELS
+  const uint32_t local_threshold=threshold;
+#else
+  /* Preserve weaker low harmonics through voiced speech at 2400 bit/s. */
+  const uint32_t local_threshold=!decoder_is_3200(s)&&band<2&&s->previous_half_voiced?
+                                threshold/2:threshold;
+#endif
+  const bool noise=!periodic_band || (uint32_t)harmonic<local_threshold;
+#if !defined(RSVC1200_KERNELS) && (!defined(RSVC_RATE) || RSVC_RATE == 3200)
+  /* The endpoint spectrum determines which harmonics stay periodic.
+   * Measure their levels near the middle of the glide. */
+  if(periodic_amp&&!noise)harmonic=periodic_amp[m];
+#endif
+#if !defined(RSVC1200_KERNELS) && (!defined(RSVC_RATE) || RSVC_RATE == 3200)
+  if(quiet_bass&&!noise&&frequency>=1020054733u)harmonic-=harmonic/2;
+#endif
   int32_t hr=0,hi=0;
   /* A noise band inside a voiced half uses random phase directly. */
   if(!voiced || !noise)
   {
-   const unsigned at=bin/2;
-   int32_t real=re[at],imag=im[at];
-   if(bin&1u) {
+#if !defined(RSVC1200_KERNELS) && (!defined(RSVC_RATE) || RSVC_RATE == 2400)
+   /* Use the same analysis frequency for a harmonic's magnitude and phase. */
+   const unsigned matched_bin=voiced?((sample_pitch*(uint32_t)m+4194304u)>>23):bin;
+   const unsigned response_bin=matched_bin>255u?255u:matched_bin;
+#else
+   const unsigned response_bin=bin;
+#endif
+   int32_t real,imag;
+#if !defined(RSVC1200_KERNELS) && (!defined(RSVC_RATE) || RSVC_RATE == 2400)
+   const uint32_t phase_frequency=voiced?sample_pitch*(uint32_t)m:frequency;
+   if(!decoder_is_3200(s)&&(voiced)&&phase_frequency<0x80000000u) {
+    const unsigned at=phase_frequency>>24;
+    const unsigned fraction=(phase_frequency>>19)&31u;
+    real=interpolate_lpc_component(re[at],re[at+1],fraction);
+    imag=interpolate_lpc_component(im[at],im[at+1],fraction);
+   } else
+#endif
+   {
+   const unsigned at=response_bin/2;
+   real=re[at];imag=im[at];
+   if(response_bin&1u) {
     real=spectrum_midpoint(real,re[at+1]);
     imag=spectrum_midpoint(imag,im[at+1]);
    }
+   }
    uint32_t ar=real<0?0u-(uint32_t)real:(uint32_t)real;
    uint32_t ai=imag<0?0u-(uint32_t)imag:(uint32_t)imag;
-   uint32_t peak=ar>ai?ar:ai;int down=peak?17-__builtin_clz(peak):0;if(down<0)down=0;
+   uint32_t peak=ar|ai;int down=peak?17-__builtin_clz(peak):0;if(down<0)down=0;
    hr=real>>down;hi=-(imag>>down);
    uint32_t norm=rsvc_isqrt32((uint32_t)(hr*hr)+(uint32_t)(hi*hi));
    if(norm){hr=hr*32767/(int32_t)norm;hi=hi*32767/(int32_t)norm;}
@@ -448,7 +601,16 @@ static void synthesize(rsvc_decoder *s,int16_t *out,uint32_t start,uint32_t wo,i
   if(noise) {
    uint32_t phase=random_phase(s);
    unsigned old_bin=bin;
-   if(smooth_phase && voiced && s->noise_bin_epoch[bin]+1!=epoch) {
+#if !defined(RSVC1200_KERNELS) && (!defined(RSVC_RATE) || RSVC_RATE == 3200)
+   if(decoder_is_3200(s)&&smooth_phase&&voiced&&s->previous_half_voiced&&!quiet_bass&&bin>=96u) {
+    const uint32_t previous_frequency=prior_wo*(uint32_t)m;
+    const unsigned candidate=(previous_frequency+4194304u)>>23;
+    const unsigned distance=candidate>bin?candidate-bin:bin-candidate;
+    if(candidate<256u&&distance<=5u&&s->noise_bin_epoch[candidate]+1==epoch)
+     old_bin=candidate;
+   }
+#endif
+   if(old_bin==bin && smooth_phase && voiced && s->noise_bin_epoch[bin]+1!=epoch) {
     /* Follow a noise component that moved to a nearby FFT bin during
      * a small pitch change. Prefer the prior bin in the expected direction. */
     const bool rising=wo>=prior_wo;
@@ -473,6 +635,46 @@ static void synthesize(rsvc_decoder *s,int16_t *out,uint32_t start,uint32_t wo,i
      * At 1 kHz and above, use the average frequency so any remaining
      * jitter is centered around phase agreement halfway through the overlap. */
     int32_t jitter=(int32_t)phase/2;
+#if !defined(RSVC_RATE) || RSVC_RATE == 2400
+    const bool diffuse_noise=!decoder_is_3200(s)&&s->diffuse_noise;
+#else
+    const bool diffuse_noise=false;
+#endif
+    if(!voiced&&!diffuse_noise) {
+#if !defined(RSVC_RATE) || RSVC_RATE == 2400
+     /* Keep full phase variation in continuing, low-level unvoiced
+      * speech to reduce 20 ms repeats on the 50 Hz synthesis grid. */
+     const bool decorrelate=!decoder_is_3200(s)&&!s->previous_half_voiced&&
+                            s->last_pcm_peak>=128u&&s->last_pcm_peak<3072u;
+     if(!decorrelate)
+#endif
+      jitter/=2;
+    }
+    const bool treble_drift=bin>=144u&&(decoder_is_3200(s)||diffuse_noise);
+    if(!voiced&&!s->previous_half_voiced&&(treble_drift
+#if !defined(RSVC_RATE) || RSVC_RATE == 3200
+                                         ||extend_noise_drift
+#endif
+       )) {
+     /* Hold each bin's drift rate for several hops. */
+     uint32_t key=(bin*UINT32_C(2654435761))^((epoch/8u)*UINT32_C(2246822519));
+     key^=key>>15;
+     key*=UINT32_C(3266489917);
+#if !defined(RSVC_RATE) || RSVC_RATE == 3200
+     if(decoder_is_3200(s)) {
+      /* Spread phase advance over a half turn to limit both 20 ms
+       * repeats and their 40 ms inversions in unvoiced noise. */
+      const int32_t drift=((int32_t)(key>>22)-512)*(1<<21);
+      jitter=(int32_t)phase/8+drift;
+     } else
+#endif
+     {
+      const int32_t nominal_drift=(int32_t)(((UINT64_C(1)<<32)+5u)/10u);
+      const int32_t spread=((int32_t)((key>>22)&511u)-256)*(1<<18);
+      const int32_t drift=nominal_drift+spread;
+      jitter=(int32_t)phase/8+(key>>31?drift:-drift);
+     }
+    }
     uint32_t advance=80u*old_bin;
     if(old_bin!=bin) {
      jitter/=2;
@@ -534,11 +736,11 @@ static void synthesize(rsvc_decoder *s,int16_t *out,uint32_t start,uint32_t wo,i
   if(pitch_jump||!s->previous_half_voiced||incompatible_pitch)
    left=(rsvc_pitch_glide){glide.phase-80u*wo,wo,wo};
 #endif
-  s->phase=synthesize_periodic(pcm,left,glide,periodic,L,r,i);
+  s->phase=synthesize_periodic(s,pcm,left,glide,periodic,L,r,i);
  } else s->phase+=clock_wo*80u;
  s->previous_glide=glide;
 #ifndef RSVC1200_KERNELS
- const bool unvoiced_overlap=!voiced && !s->previous_half_voiced;
+ const bool unvoiced_overlap=decoder_is_3200(s) && !voiced && !s->previous_half_voiced;
 #endif
  s->previous_half_voiced=voiced!=0;
  /* Complementary raised-cosine weights reach each window center with
@@ -620,7 +822,7 @@ static uint32_t spectral_turns(int32_t endpoint)
 
 bool rsvc_synthesize_frame_20ms(rsvc_decoder *s,int16_t *speech,
                                   unsigned wi,unsigned ei,unsigned first,unsigned last,
-                                  const int32_t *midpoint)
+                                  const int32_t *midpoint, int32_t gain_correction)
 {
 #if defined(RSVC_RATE) && RSVC_RATE != 3200
  (void)midpoint;
@@ -637,7 +839,7 @@ bool rsvc_synthesize_frame_20ms(rsvc_decoder *s,int16_t *speech,
  const bool jump=continuous&&(8u*pitch>11u*s->wo||8u*s->wo>11u*pitch);
  const uint32_t voiced_midpoint=jump?s->wo:s->wo/2+pitch/2;
  const uint32_t midpoint_pitch=first?(continuous?voiced_midpoint:pitch):noise_grid_wo;
- const int32_t midpoint_gain=(s->energy+energy)/2;
+ const int32_t midpoint_gain=(s->energy+energy)/2+gain_correction;
  /* Four gain steps are approximately 6.25 dB. */
  const bool delay_attack=energy-s->energy>4*34016;
  uint32_t lsp[spectral_order];
@@ -671,9 +873,37 @@ bool rsvc_synthesize_frame_20ms(rsvc_decoder *s,int16_t *speech,
   else if(midpoint)
    for(unsigned j=0;j<spectral_order;j++)ls[j]=spectral_turns(midpoint[j]);
 #endif
-  else
+  else if(decoder_is_3200(s))
    for(unsigned j=0;j<spectral_order;j++)ls[j]=s->lsp[j]/2+lsp[j]/2;
-  amplitudes(s,ls,wo,L,half?energy:midpoint_gain,re,im,amp,noise_amp,background);
+  else {
+   /* Favor the established spectrum during an attack and the new one
+    * during a release so the midpoint follows the coded level change. */
+   const int32_t numerator=rsvc_2400_midpoint_numerator(energy-s->energy);
+   for(unsigned j=0;j<spectral_order;j++) {
+    const int32_t delta=(int32_t)(lsp[j]-s->lsp[j]);
+    ls[j]=s->lsp[j]+(uint32_t)((delta/16)*numerator);
+   }
+  }
+  /* Sample the envelope near the middle of the glide. The oscillator
+   * still uses the transmitted pitch at the end of the hop. */
+  uint32_t sample_pitch=wo;
+  if((mask&1u)&&s->previous_half_voiced&&!jump) {
+   const int32_t change=(int32_t)start-(int32_t)wo;
+   const int32_t bound=(int32_t)(wo/5);
+   if(change> -bound&&change<bound)
+    sample_pitch=(uint32_t)((int32_t)wo+change*4/8);
+  }
+  const bool mode3200=decoder_is_3200(s);
+  const uint32_t analysis_pitch=mode3200?wo:sample_pitch;
+#if !defined(RSVC_RATE) || RSVC_RATE == 3200
+  int32_t glide_amp[81];
+  int32_t *periodic_amp=mode3200&&sample_pitch!=wo?glide_amp:NULL;
+#endif
+  amplitudes(s,ls,analysis_pitch,L,half?energy:midpoint_gain,re,im,amp,noise_amp,background
+#if !defined(RSVC_RATE) || RSVC_RATE == 3200
+             ,sample_pitch,periodic_amp
+#endif
+             );
   /* Fade in the first aperiodic component over one FFT bin (15.625 Hz)
    * below the 150 Hz cutoff. A hard switch can cause a bass level step. */
   enum { first_noise_cutoff=80530637u, first_noise_fade=1u<<23, first_noise_floor=1049 };
@@ -689,7 +919,14 @@ bool rsvc_synthesize_frame_20ms(rsvc_decoder *s,int16_t *speech,
   /* A lone voiced half starts at its coded pitch. On a drop beyond 5:4,
    * fading in on the faster trajectory shifts the harmonics up. */
   const bool release_jump=!half && (first&1u) && !last && s->voiced && 4u*s->wo>5u*wo;
-  synthesize(s,speech+half*80,start,wo,L,mask,(half&&jump)||release_jump,delay_attack,amp,re,im,noise_amp);
+  synthesize(s,speech+half*80,start,wo,L,mask,(half&&jump)||release_jump,delay_attack,amp,re,im,noise_amp
+#if !defined(RSVC1200_KERNELS) && (!defined(RSVC_RATE) || RSVC_RATE == 2400)
+             ,analysis_pitch
+#endif
+#if !defined(RSVC_RATE) || RSVC_RATE == 3200
+             ,periodic_amp
+#endif
+             );
  }
  s->wo=endpoint_pitch;s->voiced=last!=0;s->energy=energy;memcpy(s->lsp,lsp,sizeof lsp);
  return (first|last)!=0;
@@ -743,13 +980,60 @@ static int32_t chebyshev(const int32_t *q,int32_t x,unsigned half) {
  for(unsigned j=0;j<half;j++){int32_t b=(int32_t)((uint32_t)q[j]+m17_smul_shift(x,b1,29)-(uint32_t)b2);b2=b1;b1=b;}
  return (int32_t)((uint32_t)q[half]+m17_smul_shift(x,b1,30)-(uint32_t)b2);
 }
-static uint32_t acos_turn(int32_t x) {
- unsigned lo=0,hi=2048;
- while(lo+1<hi){unsigned m=(lo+hi)/2;if(c2_cos[m]>=x)lo=m;else hi=m;}
- uint32_t d=(uint32_t)(c2_cos[lo]-c2_cos[hi]);
- uint32_t f=d?(uint32_t)(((uint64_t)(c2_cos[lo]-x)<<20)/d):0;
- if(f>1048576)f=1048576;
- return (lo<<20)+f;
+#ifndef RSVC1200_KERNELS
+/* Lower cosine-table indices for uniform buckets across Q30 [-1, 1]. */
+static const uint16_t lsf_angle_buckets[257]={
+ 2047, 1966, 1932, 1906, 1884, 1865, 1847, 1831, 1816, 1802, 1788, 1775, 1763, 1751, 1740, 1729,
+ 1718, 1708, 1698, 1688, 1678, 1669, 1660, 1651, 1642, 1633, 1625, 1616, 1608, 1600, 1592, 1584,
+ 1576, 1569, 1561, 1554, 1546, 1539, 1532, 1525, 1518, 1511, 1504, 1497, 1490, 1483, 1477, 1470,
+ 1464, 1457, 1451, 1444, 1438, 1432, 1425, 1419, 1413, 1407, 1401, 1395, 1389, 1383, 1377, 1371,
+ 1365, 1359, 1353, 1347, 1342, 1336, 1330, 1324, 1319, 1313, 1307, 1302, 1296, 1291, 1285, 1280,
+ 1274, 1269, 1263, 1258, 1252, 1247, 1241, 1236, 1231, 1225, 1220, 1215, 1209, 1204, 1199, 1193,
+ 1188, 1183, 1178, 1172, 1167, 1162, 1157, 1152, 1146, 1141, 1136, 1131, 1126, 1121, 1115, 1110,
+ 1105, 1100, 1095, 1090, 1085, 1080, 1074, 1069, 1064, 1059, 1054, 1049, 1044, 1039, 1034, 1029,
+ 1024, 1018, 1013, 1008, 1003, 998, 993, 988, 983, 978, 973, 967, 962, 957, 952, 947,
+ 942, 937, 932, 926, 921, 916, 911, 906, 901, 895, 890, 885, 880, 875, 869, 864,
+ 859, 854, 848, 843, 838, 832, 827, 822, 816, 811, 806, 800, 795, 789, 784, 778,
+ 773, 767, 762, 756, 751, 745, 740, 734, 728, 723, 717, 711, 705, 700, 694, 688,
+ 682, 676, 670, 664, 658, 652, 646, 640, 634, 628, 622, 615, 609, 603, 596, 590,
+ 583, 577, 570, 564, 557, 550, 543, 536, 529, 522, 515, 508, 501, 493, 486, 478,
+ 471, 463, 455, 447, 439, 431, 422, 414, 405, 396, 387, 378, 369, 359, 349, 339,
+ 329, 318, 307, 296, 284, 272, 259, 245, 231, 216, 200, 182, 163, 141, 115, 81,
+ 0,
+};
+#endif
+
+static uint32_t acos_turn(int32_t x)
+{
+ unsigned lo = 0, hi = 2048;
+#ifndef RSVC1200_KERNELS
+ const unsigned bucket = ((uint32_t)x + (1u << 30)) >> 23;
+ if (bucket < 256u) {
+  lo = lsf_angle_buckets[bucket + 1];
+  hi = (unsigned)lsf_angle_buckets[bucket] + 1;
+ }
+#endif
+ while (lo + 1 < hi) {
+  const unsigned mid = (lo + hi) / 2;
+  if (c2_cos[mid] >= x) lo = mid;
+  else hi = mid;
+ }
+ const uint32_t step = (uint32_t)(c2_cos[lo] - c2_cos[hi]);
+ const int32_t distance = c2_cos[lo] - x;
+#ifndef RSVC1200_KERNELS
+ if (step && (uint32_t)distance <= step) {
+  /* A cosine-table step fits in 21 bits. Compute the Q20 quotient
+   * in two groups so both dividends fit in 32 bits. */
+  const uint32_t dividend = (uint32_t)distance << 11;
+  const uint32_t high = dividend / step;
+  const uint32_t remainder = dividend - high * step;
+  const uint32_t fraction = (high << 9) + ((remainder << 9) / step);
+  return (lo << 20) + fraction;
+ }
+#endif
+ uint32_t fraction = step ? (uint32_t)(((uint64_t)distance << 20) / step) : 0;
+ if (fraction > (1u << 20)) fraction = 1u << 20;
+ return (lo << 20) + fraction;
 }
 static unsigned lpc_lsps(const int32_t *ak,uint32_t *lsps,unsigned order) {
  const unsigned half=order/2;
@@ -761,7 +1045,7 @@ static unsigned lpc_lsps(const int32_t *ak,uint32_t *lsps,unsigned order) {
  for(unsigned i=0;i<half;i++){p[i]=rsvc_clamp32(2ll*p[i]);q[i]=rsvc_clamp32(2ll*q[i]);}
  for(unsigned which=0;which<2;which++) {
   int32_t *a=which?q:p;uint32_t peak=1;
-  for(unsigned i=0;i<=half;i++){uint32_t v=a[i]<0?0u-(uint32_t)a[i]:(uint32_t)a[i];if(v>peak)peak=v;}
+  for(unsigned i=0;i<=half;i++){uint32_t v=a[i]<0?0u-(uint32_t)a[i]:(uint32_t)a[i];peak|=v;}
   int down=7-__builtin_clz(peak);
   for(unsigned i=0;i<=half;i++)a[i]=shift32(a[i],down);
  }
@@ -801,14 +1085,17 @@ static unsigned lpc_analyze(const int32_t windowed[320],uint32_t lsps[spectral_o
                             const int32_t bandwidth[spectral_order+1],int32_t *gain
 #ifdef RSVC1200_KERNELS
                             ,int32_t *analyzed_gain
+#else
+                            ,int32_t *log_gain
 #endif
                             ) {
  uint32_t peak=1;
- for(unsigned i=21;i<300;i++){uint32_t a=windowed[i]<0?0u-(uint32_t)windowed[i]:(uint32_t)windowed[i];if(a>peak)peak=a;}
+ for(unsigned i=21;i<300;i++){uint32_t a=windowed[i]<0?0u-(uint32_t)windowed[i]:(uint32_t)windowed[i];peak|=a;}
  int down=18-__builtin_clz(peak);int16_t samples[279];
  for(unsigned i=0;i<279;i++)samples[i]=(int16_t)shift32(windowed[21+i],down);
  int32_t r[spectral_order+1],a[spectral_order+1]={1<<22};
- const unsigned order=gain?10:spectral_order;
+ const bool gain_only=lsps==NULL;
+ const unsigned order=gain_only?10:spectral_order;
  /* Pair adjacent lags so each four-sample block shares the left samples
   * and three of the right samples. Four signed products fit in 32 bits. */
  enum { short_window_samples=120, short_window_start=(279-short_window_samples)/2,
@@ -874,18 +1161,29 @@ static unsigned lpc_analyze(const int32_t windowed[320],uint32_t lsps[spectral_o
   if(correction< -max_gain_correction_q16)correction=-max_gain_correction_q16;
   elog+=correction;
  }
- if(gain) {
+ if(gain_only) {
   *gain=elog;
   return 0;
  }
 #ifdef RSVC1200_KERNELS
  *analyzed_gain=elog;
+#else
+ if(log_gain)*log_gain=elog;
 #endif
  for(unsigned j=0;j<=spectral_order;j++)a[j]=mul(a[j],bandwidth[j],30);
  if(lpc_lsps(a,lsps,spectral_order)!=spectral_order)
   for(unsigned j=0;j<spectral_order;j++)lsps[j]=(uint32_t)(((uint64_t)j<<31)/spectral_order);
  enum { energy_levels=32 };
  int index=((elog-gain_headroom_q16+217706)*energy_levels+544264)/1088529;
+#ifndef RSVC1200_KERNELS
+ if(index<3) {
+  for(unsigned j=0;j<3;j++) {
+   const int32_t split=(rsvc_gain_from_index(j)+rsvc_gain_from_index(j+1))/2;
+   if(elog<=split)return j;
+  }
+  return 3;
+ }
+#endif
  return index<0?0:index>=energy_levels?energy_levels-1:(unsigned)index;
 }
 RSVC_CORE_INIT void rsvc_init_encoder(rsvc_encoder *s,const int16_t mean[spectral_order])
@@ -939,12 +1237,8 @@ M17_TX_HOT void rsvc_analyze_frame_20ms(rsvc_encoder *s,const int16_t *speech,
  const rsvc_pitch_estimate first_pitch=rsvc_pitch_analyze(pitch,RSVC_PITCH_AT_LPC_HOP);
  const unsigned first_period=first_pitch.period_q8;
  const unsigned first=first_pitch.voicing?rsvc_pitch_band_mask(pitch,first_period,false,prior):0;
-#if !defined(RSVC_RATE) || RSVC_RATE == 3200
  /* Advancing by 80 samples drops the start of the midpoint window. */
  if(midpoint_prefix)memcpy(midpoint_prefix,s->filtered_speech+21,midpoint_prefix_samples*sizeof *midpoint_prefix);
-#else
- (void)midpoint_prefix;
-#endif
  nlp_advance(s,speech+80);
  prior=(first&1u)?pitch->previous_voiced_period:0;
  const rsvc_pitch_estimate last_pitch=rsvc_pitch_analyze(pitch,RSVC_PITCH_AT_LPC_HOP);
@@ -968,7 +1262,7 @@ M17_TX_HOT void rsvc_analyze_frame_20ms(rsvc_encoder *s,const int16_t *speech,
  /* Preserve more formant definition around transitions. Keep extra
   * widening when both halves sustain a periodic low band. */
  const int32_t *bandwidth=clean_lpc_bandwidth[(first&last_mask&1u)!=0];
- const unsigned ei=lpc_analyze(s->windowed,lsps,bandwidth,NULL);
+ const unsigned ei=lpc_analyze(s->windowed,lsps,bandwidth,NULL,NULL);
  lsp_to_spectral_vector(lsps,target);
  frame->pitch=(unsigned)wi;
  frame->gain=ei;
@@ -978,17 +1272,23 @@ M17_TX_HOT void rsvc_analyze_frame_20ms(rsvc_encoder *s,const int16_t *speech,
  spectral_weights(pitch->power,target,frame->weights);
 }
 
-#if !defined(RSVC_RATE) || RSVC_RATE == 3200
-bool rsvc_analyze_midpoint_envelope(rsvc_encoder *s,const int16_t midpoint_prefix[midpoint_prefix_samples],
-                                    const rsvc_frame_parameters *frame,int32_t target[spectral_order],
-                                    uint8_t weights[spectral_order])
+static void prepare_midpoint_window(rsvc_encoder *s,const int16_t midpoint_prefix[midpoint_prefix_samples])
 {
  for(unsigned j=21;j<80;j++)s->windowed[j]=((int32_t)midpoint_prefix[j-21]*c2_window[j])>>15;
  for(unsigned j=80;j<300;j++)s->windowed[j]=((int32_t)s->filtered_speech[j-80]*c2_window[j])>>15;
+}
+
+
+#if !defined(RSVC_RATE) || RSVC_RATE == 3200 || RSVC_RATE == 2400
+bool rsvc_analyze_midpoint_envelope(rsvc_encoder *s,const int16_t midpoint_prefix[midpoint_prefix_samples],
+                                    const rsvc_frame_parameters *frame,int32_t target[spectral_order],
+                                    uint8_t weights[spectral_order], int32_t *log_gain)
+{
+ prepare_midpoint_window(s,midpoint_prefix);
  uint32_t lsps[spectral_order];
  const int32_t *bandwidth=clean_lpc_bandwidth[(frame->first_mask&frame->last_mask&1u)!=0];
- const unsigned gain=lpc_analyze(s->windowed,lsps,bandwidth,NULL);
- if(!gain||!lsps[0])return false;
+ lpc_analyze(s->windowed,lsps,bandwidth,NULL,log_gain);
+ if(!lsps[0])return false;
  lsp_to_spectral_vector(lsps,target);
  spectral_weights(s->pitch.power,target,weights);
  return true;

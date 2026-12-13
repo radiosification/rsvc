@@ -47,7 +47,8 @@ typedef struct {
     /* Rate K needs the input position to align pitch with its envelope. */
     int64_t pitch_samples_seen;
 #endif
-    int32_t square[320],filtered[64],memx, memy;
+    /* One hop of squared input and the 47 preceding decimator samples. */
+    int32_t square[127],filtered[64],memx, memy;
     unsigned previous_bin;
     unsigned previous_voiced_period, pitch_tolerance_q16;
     unsigned unvoiced_pitch_halves;
@@ -83,7 +84,13 @@ typedef struct {
     int32_t energy, bg, overlap[160];
     int voiced;
     bool previous_half_voiced;
+#if !defined(RSVC_RATE) || RSVC_RATE == 2400
+    bool diffuse_noise;
+#endif
     rsvc_noise_floor noise_floor;
+#if !defined(RSVC_RATE)
+    bool mode3200;
+#endif
     int32_t envelope_even_power[128], envelope_remove;
 } rsvc_decoder;
 
@@ -95,8 +102,10 @@ typedef rsvc_decoder rsvc3200_decoder;
 
 void rsvc3200_encoder_init(rsvc3200_encoder *state);
 void rsvc3200_decoder_init(rsvc3200_decoder *state);
-/* Packet fields are Gray-coded. The 6-bit midpoint envelope index is Gray-coded
- * before splitting it across the packet. Use matching 3200 encoder and decoder versions. */
+/* The Gray-coded midpoint field jointly corrects gain and spectrum.
+ * Fully unvoiced packets use the pitch field for midpoint gain and a
+ * within-frame noise envelope. Other packets carry a 7-bit absolute pitch.
+ * Use matching 3200 bit/s encoder and decoder versions. */
 void rsvc3200_encode(rsvc3200_encoder *state, uint8_t *packet, const int16_t *pcm);
 /* Returns true if either half of the frame is voiced. */
 bool rsvc3200_decode(rsvc3200_decoder *state, int16_t *pcm, const uint8_t *packet);
@@ -108,8 +117,9 @@ typedef rsvc_decoder rsvc2400_decoder;
 
 void rsvc2400_encoder_init(rsvc2400_encoder *state);
 void rsvc2400_decoder_init(rsvc2400_decoder *state);
-/* The 2400 bit/s mode shares its voicing codebook with 3200. The initial
- * 2400 release uses different LPC codebooks. */
+/* Fully unvoiced packets use the pitch field for midpoint gain,
+ * a noise envelope and a wider phase step during frication.
+ * Use matching 2400 bit/s encoder and decoder versions. */
 void rsvc2400_encode(rsvc2400_encoder *state, uint8_t *packet, const int16_t *pcm);
 /* Returns true if either half of the frame is voiced. */
 bool rsvc2400_decode(rsvc2400_decoder *state, int16_t *pcm, const uint8_t *packet);

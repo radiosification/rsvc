@@ -148,15 +148,19 @@ static inline unsigned lpc12_partial_error(const int32_t *target, const int16_t 
 static unsigned lpc12_search_unpacked(const int32_t *target,
                                      const int16_t (*row)[lpc_endpoint_order], unsigned entries)
 {
+ /* The central frequencies reject more candidates early. Keep the row
+  * order so equal distances still select the first codeword. */
  unsigned best_error = UINT_MAX, best = 0;
  for (unsigned k = 0; k < entries; k++, row++) {
-  unsigned error = lpc12_partial_error(target, *row, 0, 2);
+  unsigned error = lpc12_partial_error(target, *row, 6, 8);
+  if (error >= best_error) continue;
+  error += lpc12_partial_error(target, *row, 4, 6);
   if (error >= best_error) continue;
   error += lpc12_partial_error(target, *row, 2, 4);
   if (error >= best_error) continue;
-  error += lpc12_partial_error(target, *row, 4, 8);
-  if (error >= best_error) continue;
-  error += lpc12_partial_error(target, *row, 8, lpc_endpoint_order);
+  error += lpc12_partial_error(target, *row, 8, 10);
+  error += lpc12_partial_error(target, *row, 10, 12);
+  error += lpc12_partial_error(target, *row, 0, 2);
   if (error < best_error) {
    best_error = error;
    best = k;
@@ -181,17 +185,17 @@ static unsigned lpc12_search_weighted(const int32_t *target, const uint8_t *row,
 {
  unsigned best = 0, limit = UINT_MAX;
  for (unsigned k = 0; k < entries; k++, row += lpc12_packed_row_bytes) {
-  unsigned error=lpc12_weighted_pair(target,weights,row,true);
-  if(error>=limit)continue;
-  error+=lpc12_weighted_pair(target+2,weights+2,row+3,false);
-  if(error>=limit)continue;
-  error+=lpc12_weighted_pair(target+4,weights+4,row+6,true);
-  if(error>=limit)continue;
-  error+=lpc12_weighted_pair(target+6,weights+6,row+9,false);
-  if(error>=limit)continue;
-  error+=lpc12_weighted_pair(target+8,weights+8,row+12,true);
-  if(error>=limit)continue;
-  error+=lpc12_weighted_pair(target+10,weights+10,row+15,false);
+  unsigned error = lpc12_weighted_pair(target + 6, weights + 6, row + 9, false);
+  if (error >= limit) continue;
+  error += lpc12_weighted_pair(target + 4, weights + 4, row + 6, true);
+  if (error >= limit) continue;
+  error += lpc12_weighted_pair(target + 2, weights + 2, row + 3, false);
+  if (error >= limit) continue;
+  error += lpc12_weighted_pair(target + 8, weights + 8, row + 12, true);
+  if (error >= limit) continue;
+  error += lpc12_weighted_pair(target + 10, weights + 10, row + 15, false);
+  if (error >= limit) continue;
+  error += lpc12_weighted_pair(target, weights, row, true);
   if (error < limit) {
    limit = error;
    best = k;
@@ -215,15 +219,17 @@ static unsigned lpc12_search_packed(const int32_t *target, const uint8_t *packed
   * enough to reject a row, in the same order as the unpacked search. */
  unsigned best_error = UINT_MAX, best = 0;
  for (unsigned k = 0; k < entries; k++, packed += lpc12_packed_row_bytes) {
-  unsigned error = lpc12_packed_pair_error(target,packed,true);
+  unsigned error = lpc12_packed_pair_error(target + 6, packed + 9, false);
   if (error >= best_error) continue;
-  error += lpc12_packed_pair_error(target + 2, packed + 3,false);
+  error += lpc12_packed_pair_error(target + 4, packed + 6, true);
   if (error >= best_error) continue;
-  error += lpc12_packed_pair_error(target + 4, packed + 6,true);
-  error += lpc12_packed_pair_error(target + 6, packed + 9,false);
+  error += lpc12_packed_pair_error(target + 2, packed + 3, false);
   if (error >= best_error) continue;
-  error += lpc12_packed_pair_error(target + 8, packed + 12,true);
-  error += lpc12_packed_pair_error(target + 10, packed + 15,false);
+  error += lpc12_packed_pair_error(target + 8, packed + 12, true);
+  if (error >= best_error) continue;
+  error += lpc12_packed_pair_error(target + 10, packed + 15, false);
+  if (error >= best_error) continue;
+  error += lpc12_packed_pair_error(target, packed, true);
   if (error < best_error) {
    best_error = error;
    best = k;
@@ -237,10 +243,43 @@ static unsigned lpc12_search_packed(const int32_t *target, const uint8_t *packed
 #include "3200/lpc12_split_final.h"
 #endif
 
+#if defined(RSVC_PRUNE_ABSOLUTE_LSF)
+/* A bound on the final absolute stage lets an already better predictor
+ * end the search. The monotone spacing clamp keeps each reconstructed
+ * frequency between the two clamped limits, even when a limit moves
+ * because an earlier frequency had to be moved. */
+static bool absolute_lsf_excluded(const lpc_spectral_vector target,
+                                  const lpc_spectral_vector current,
+                                  const uint8_t *weights,unsigned limit)
+{
+ int32_t lowest=0,highest=0;
+ unsigned bound=0;
+ for(unsigned j=0;j<lpc_endpoint_order;j++) {
+  const int32_t floor=current[j]+absolute_lsf_minimum[j];
+  const int32_t ceiling=current[j]+absolute_lsf_maximum[j];
+  const int32_t maximum=4000*8-(lpc_endpoint_order-j)*25*8;
+  lowest=floor>lowest+200?floor:lowest+200;
+  highest=ceiling>highest+200?ceiling:highest+200;
+  if(lowest>maximum)lowest=maximum;
+  if(highest>maximum)highest=maximum;
+  const int32_t delta=target[j]<lowest?lowest-target[j]:target[j]>highest?target[j]-highest:0;
+  const int32_t half=delta/2;
+  bound+=weights?lpc12_weighted_term(delta,weights[j]):(unsigned)(half*half);
+  /* Equal final errors still prefer the absolute codebook. */
+  if(bound>limit)return true;
+ }
+ return false;
+}
+#endif
+
 #ifndef RSVC1200_KERNELS
-static void lpc12_search(const lpc_spectral_vector target, const lpc12_codebook *book,
+static bool lpc12_search(const lpc_spectral_vector target, const lpc12_codebook *book,
                          lpc_spectral_vector reconstructed, unsigned *indices, unsigned stages,
-                         unsigned uniform_width, const uint8_t *weights,bool predictive)
+                         unsigned uniform_width, const uint8_t *weights,bool predictive
+#ifdef RSVC_PRUNE_ABSOLUTE_LSF
+                         ,unsigned limit
+#endif
+                         )
 {
  lpc_spectral_vector residual;
  for (unsigned i = 0; i < lpc_endpoint_order; i++)
@@ -277,8 +316,14 @@ static void lpc12_search(const lpc_spectral_vector target, const lpc12_codebook 
   }
   indices[stage] = best;
   offset += entries;
+#ifdef RSVC_PRUNE_ABSOLUTE_LSF
+  /* A close predictor is more likely to make the bound worthwhile. */
+  if(!predictive&&stage==2u&&limit<=240000u&&
+     absolute_lsf_excluded(target,reconstructed,weights,limit))return false;
+#endif
  }
  lpc12_bound(reconstructed);
+ return true;
 }
 
 
@@ -288,6 +333,19 @@ static void lpc12_encode_endpoint(uint8_t *bits, unsigned *at, lpc_spectral_vect
 {
  lpc_spectral_vector absolute, predicted;
  unsigned absolute_indices[lpc12_stages], predicted_indices[lpc12_stages];
+#ifdef RSVC_PRUNE_ABSOLUTE_LSF
+ unsigned limit=UINT_MAX;
+ if(allow_prediction) {
+  lpc12_seed(predicted,previous,true);
+  lpc12_search(target,LPC12_RESIDUAL,predicted,predicted_indices,lpc12_stages,0,weights,true,UINT_MAX);
+  limit=weights?lpc12_weighted_error(target,predicted,weights):lpc12_error(target,predicted);
+ }
+ lpc12_seed(absolute,previous,false);
+ const bool complete=lpc12_search(target,LPC12_ABSOLUTE,absolute,absolute_indices,
+                                 lpc12_stages,0,weights,false,limit);
+ const bool predictive=allow_prediction&&(!complete||limit<
+             (weights?lpc12_weighted_error(target,absolute,weights):lpc12_error(target,absolute)));
+#else
  lpc12_seed(absolute, previous, false);
  lpc12_search(target, LPC12_ABSOLUTE, absolute, absolute_indices,lpc12_stages,0,weights,false);
  bool predictive = false;
@@ -300,6 +358,7 @@ static void lpc12_encode_endpoint(uint8_t *bits, unsigned *at, lpc_spectral_vect
   else
    predictive = lpc12_error(target, predicted) < lpc12_error(target, absolute);
  }
+#endif
  const unsigned *indices = predictive ? predicted_indices : absolute_indices;
  for (unsigned stage = 0; stage < lpc12_stages; stage++)
   rsvc_pack(bits, at, (int)indices[stage], lpc12_endpoint_stage_bits(stage,predictive));

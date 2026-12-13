@@ -1283,3 +1283,8 @@ static const int16_t lpc12_residual[640][12] = {
   {73, -218, -181, -120, 54, -35, 199, 18, 36, -62, -160, 105},
   {-84, 242, -71, -45, 196, -103, 156, -75, -3, -193, 7, 156},
 };
+
+/* The per-frequency bounds of the last 128 absolute LSF corrections.
+ * Recompute these two rows with the final codebook stage. */
+static const int16_t absolute_lsf_minimum[12]={-428, -407, -550, -584, -542, -567, -468, -612, -624, -472, -511, -537};
+static const int16_t absolute_lsf_maximum[12]={450, 461, 584, 594, 565, 551, 633, 679, 501, 664, 633, 500};
