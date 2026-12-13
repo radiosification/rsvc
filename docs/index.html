@@ -131,6 +131,27 @@ const play = byId('play'), tracks = byId('tracks'), rates = byId('rates');
 const icon = path => '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="'+path+'"/></svg>';
 const triangle = icon('M6 3L21 12 6 21Z'), pause = icon('M5 4h5v16H5zM14 4h5v16h-5z');
 let rate = 600, selected = 'rsvc', audio, clips = [];
+// Keep at most one player per codec, including across recording and rate changes.
+const players = new Map();
+let playRequest = 0;
+function playerFor(id, src){
+  let media = players.get(id);
+  if (!media){
+    media = new Audio();
+    media.preload = 'auto';
+    players.set(id, media);
+    for (const event of ['loadedmetadata','timeupdate','seeked','play','pause','ended','error']){
+      media.addEventListener(event,()=>{
+        if (media !== audio) return;
+        if (event === 'error' && media.error) playbackFailed();
+        updateTime();
+        if (event !== 'timeupdate') updateControls();
+      });
+    }
+  }
+  if (media.getAttribute('src') !== src) media.src = src;
+  return media;
+}
 const clock = t => '0:' + t.toFixed(1).padStart(4,'0');
 
 function updateTime(){
@@ -155,19 +176,32 @@ function updateControls(){
     clip.button.firstElementChild.innerHTML = current && playing ? pause : triangle;
   }
 }
+function playbackFailed(){
+  audio.pause();
+  byId('error').textContent = 'Could not play this track. Press play to retry.';
+  updateControls();
+}
 function start(){
-  const target = audio;
+  const request = ++playRequest;
   byId('error').textContent = '';
-  target.play().catch(e => {
-    if (audio === target && e.name !== 'AbortError')
-      byId('error').textContent = 'Playback failed. Please reload the player and try again.';
+  if (audio.error){
+    const position = audio.currentTime;
+    audio.load();
+    audio.currentTime = position;
+  }
+  audio.play().catch(()=>{
+    if (request === playRequest) playbackFailed();
   });
 }
+function stopPlayback(){
+  ++playRequest;
+  audio.pause();
+}
 function toggle(){
-  if (audio.paused) start(); else audio.pause();
+  if (audio.paused || audio.error) start(); else stopPlayback();
 }
 function selectClip(clip, resume, position){
-  if (audio) audio.pause();
+  if (audio) stopPlayback();
   selected = clip.id;
   audio = clip.audio;
   audio.loop = loop.getAttribute('aria-pressed') === 'true';
@@ -184,7 +218,8 @@ function render(reset){
   const voice = speaker.value;
   for (const shape of document.querySelectorAll('#wave use')) shape.setAttribute('href','#'+voice);
   for (const b of rates.children) b.setAttribute('aria-pressed', Number(b.textContent) === rate);
-  for (const clip of clips) clip.audio.pause();
+  if (audio) stopPlayback();
+  audio = null;
   clips = [];
   tracks.replaceChildren();
   function add(id, name, bits, file = id+'-'+bits){
@@ -196,17 +231,8 @@ function render(reset){
     button.innerHTML = '<span style="display:flex"></span>'+name+'<span class="rate">'+(bits ? bits+' bit/s' : 'PCM')+'</span>';
     row.append(button);
     tracks.append(row);
-    const media = new Audio(src);
-    media.preload = 'auto';
-    const clip = {id, title, audio:media, row, button};
+    const clip = {id, title, audio:playerFor(id,src), row, button};
     clips.push(clip);
-    for (const event of ['loadedmetadata','timeupdate','seeked','play','pause','ended']){
-      media.addEventListener(event,()=>{
-        if (media !== audio) return;
-        updateTime();
-        if (event !== 'timeupdate') updateControls();
-      });
-    }
     button.onclick = () => {
       if (selected === id) toggle();
       else selectClip(clip,true,audio.ended ? 0 : audio.currentTime);
