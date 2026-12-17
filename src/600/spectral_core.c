@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: LGPL-2.1-only */
 /* RSVC modifications recorded on 2026-12-09 for the 600 bit/s integration. */
+/* 2026-12-17: advance the phase generator by a fixed stride per hop. */
 /* Spectral-grid analysis and synthesis from Codec2 by David Rowe and contributors. */
 #include <math.h>
 #include <assert.h>
@@ -99,9 +100,16 @@ void rsvc_synthesize_spectral_10ms(rsvc_spectral_core *state, int16_t *pcm,
                                   MODEL *model, COMP phase[], float gain, float amplitude_scale)
 {
     const int hop = state->n_samp;
-    rsvc_spectral_phase_synth_zero_order(hop, model, &state->ex_phase, phase, &state->phase_random,
+    /* Reserve a separate range of the phase generator for every 10 ms.
+     * Synthesis and postfiltering each consume at most MAX_AMP draws.
+     * The affine jump is 321 steps of rsvc_random15 modulo 2^32.
+     * An odd stride preserves the period of the generator. */
+    _Static_assert(2 * MAX_AMP < 321, "Increase the phase generator stride");
+    uint32_t hop_random = state->phase_random;
+    state->phase_random = hop_random * UINT32_C(2197673837) + UINT32_C(2329343225);
+    rsvc_spectral_phase_synth_zero_order(hop, model, &state->ex_phase, phase, &hop_random,
                                          state->periodic_limit);
-    rsvc_spectral_postfilter(model, &state->bg_est, &state->phase_random);
+    rsvc_spectral_postfilter(model, &state->bg_est, &hop_random);
     if (amplitude_scale != 1.0f)
         for (int h = 1; h <= model->L; ++h)
             model->A[h] *= amplitude_scale;

@@ -127,39 +127,28 @@ struct frame {
     int voicing_mask, level_hop, level_delta;
     int refinement_group;
     int fine_group;
-#ifdef BLOCK_QUIET_SHAPES
-    int skip_shape, secondary_shape;
-#endif
 #ifdef BLOCK_PACKET_PREDICTION
     float spectrum_prediction[SHAPE_DIM], innovation_scale;
 #endif
     unsigned observed_voicing;
     float observed_mid_pitch, pitch_observations[HOPS], highband_period[HOPS];
     float observed_end_pitch;
-    float shape[SHAPE_DIM], level[2], base_error;
+    union {
+        float shape[SHAPE_DIM];           /* Encoder target */
+        float spectral_delta[SHAPE_DIM];  /* Decoder refinement */
+    };
+    bool has_spectral_delta;
+    float level[2], base_error;
     float quarter[2][GRID], quarter_level[2];
 };
 
 static int skips_spectrum(const struct frame *frame)
 {
-#ifdef BLOCK_QUIET_SHAPES
-    return frame->skip_shape;
-#else
-    (void)frame;
-    return 0;
-#endif
+    /* Both ends infer comfort noise from the transmitted gains in tenths
+     * of a dB. */
+    const int *gain = block_gain_db10[frame->voiced][frame->gain];
+    return !frame->voiced && gain[0] <= -100 && gain[1] <= -100;
 }
-
-static int has_secondary_spectrum(const struct frame *frame)
-{
-#ifdef BLOCK_QUIET_SHAPES
-    return frame->secondary_shape;
-#else
-    (void)frame;
-    return 0;
-#endif
-}
-
 
 static float monotone_slope(float first, float second)
 {
@@ -1131,18 +1120,23 @@ static void decode_anchors(rsvc_spectral_core *c2, const struct frame *frame, in
                            int gain_width, enum Allocation mode, int post_filter,
                            float anchors[2][GRID], float levels[2])
 {
+    const float *gain = gain_trajectory32[frame->voiced][frame->gain];
+    if (skips_spectrum(frame)) {
+        /* Give the unvoiced excitation a flat envelope at the decoded level. */
+        for (int i = 0; i < 2; i++) {
+            levels[i] = gain[i];
+            for (int k = 0; k < GRID; k++)
+                anchors[i][k] = gain[i];
+        }
+        return;
+    }
     const struct spectral_codebook *books = shape_books(frame, mode);
     float expanded[SHAPE_DIM], fine_expanded[SHAPE_DIM];
     const float *coarse = coarse_codeword(books, frame->first, expanded);
     const float *fine = fine_codeword(books + 1, frame, mode, fine_expanded);
-    const float *gain = gain_trajectory32[frame->voiced][frame->gain];
-    const float *shift = NULL, *level_shift = NULL, *joint_gain = NULL, *extra_shape = NULL;
-    if (gain_width) {
-        if (has_secondary_spectrum(frame))
-            extra_shape = shape_refinement_book(frame, gain_width) + SHAPE_DIM * frame->gain_extra;
-        else
-            level_shift = block_gain_refinements[frame->voiced][gain_width] + 2 * frame->gain_extra;
-    }
+    const float *shift = NULL, *level_shift = NULL, *joint_gain = NULL;
+    if (gain_width)
+        level_shift = block_gain_refinements[frame->voiced][gain_width] + 2 * frame->gain_extra;
     if (shape_width) {
 #ifdef BLOCK_JOINT_VECTORS
         if (joint_vector_mode(mode)) {
@@ -1159,8 +1153,8 @@ static void decode_anchors(rsvc_spectral_core *c2, const struct frame *frame, in
             float shape = coarse[j] + fine[j];
             if (shift)
                 shape += shift[j];
-            if (extra_shape)
-                shape += 0.72f * extra_shape[j];
+            if (frame->has_spectral_delta)
+                shape += frame->spectral_delta[j];
             anchors[i][k] = shape * (i ? 1.0f : 1.25f);
         }
         if (post_filter)

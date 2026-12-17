@@ -60,6 +60,8 @@ static void choose_learned_joint(struct frame frames[FRAMES], enum Allocation mo
 {
     for (int i = 0; i < FRAMES; i++) {
         struct frame *frame = frames + i;
+        if (skips_spectrum(frame))
+            continue;
         const struct spectral_codebook *books = shape_books(frame, mode);
         const int bank = learned_fine_bank(frame);
         const int16_t *fine = learned_fine_books[bank];

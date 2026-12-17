@@ -18,6 +18,8 @@ static int coarse_context(enum Allocation mode)
 
 static int short_index_allowed(const struct frame *frame, enum Allocation mode)
 {
+    if (skips_spectrum(frame) || skips_spectrum(frame - 1))
+        return 0;
     return coarse_context(mode) || frame->voiced == frame[-1].voiced;
 }
 
@@ -150,15 +152,14 @@ static void coarse_refinement_rates(const struct frame frames[FRAMES], enum Allo
                                      int profile, int shape_width[FRAMES], int gain_width[FRAMES])
 {
     if (joint_vector_mode(mode)) {
-#ifdef BLOCK_QUIET_SHAPES
         int active_count = 0;
         for (int i = 0; i < FRAMES; i++)
-            active_count += !frames[i].skip_shape;
+            active_count += !skips_spectrum(frames + i);
         if (active_count < FRAMES) {
             int priority[FRAMES];
             for (int i = 0; i < FRAMES; i++)
-                priority[i] = frames[i].skip_shape ? 0 : 100 + 45 * refinement_motion(frames, i) +
-                                                           20 * !frames[i].voiced;
+                priority[i] = skips_spectrum(frames + i) ? 0 :
+                    100 + 45 * refinement_motion(frames, i) + 20 * !frames[i].voiced;
             const int limit = active_count * MAX_REFINEMENT;
             const int joint_bits = bits < limit ? bits : limit;
             const int extra = bits - joint_bits < limit ? bits - joint_bits : limit;
@@ -166,7 +167,6 @@ static void coarse_refinement_rates(const struct frame frames[FRAMES], enum Allo
             distribute_refinements(priority, extra, gain_width);
             return;
         }
-#endif
         const int joint_bits = bits < FRAMES * MAX_REFINEMENT ? bits : FRAMES * MAX_REFINEMENT;
         allocate_refinements(frames, ENTROPY_SPLIT, bits - joint_bits, -1, gain_width);
         if (mode == COARSE_GAIN_JOINT_VECTOR) {
@@ -462,17 +462,9 @@ static void select_joint_vector(struct frame *frame, int packet_index, enum Allo
     frame->refinement = nearest(book, 1 << shape_width, target, weighted, dimensions);
     if (gain_width) {
         const float *chosen = book + dimensions * frame->refinement;
-        if (has_secondary_spectrum(frame)) {
-            float residual[SHAPE_DIM];
-            for (int k = 0; k < SHAPE_DIM; k++)
-                residual[k] = (target[k + 2] - chosen[k + 2]) / 0.72f;
-            frame->gain_extra = nearest(shape_refinement_book(frame, gain_width), 1 << gain_width,
-                                         residual, weights, SHAPE_DIM);
-        } else {
-            const float *extra = block_gain_refinements[frame->voiced][gain_width];
-            const float level[2] = {target[0] - chosen[0], target[1] - chosen[1]};
-            frame->gain_extra = nearest(extra, 1 << gain_width, level, weighted, 2);
-        }
+        const float *extra = block_gain_refinements[frame->voiced][gain_width];
+        const float level[2] = {target[0] - chosen[0], target[1] - chosen[1]};
+        frame->gain_extra = nearest(extra, 1 << gain_width, level, weighted, 2);
     }
 }
 #endif
@@ -966,6 +958,7 @@ static void search_shape_prefix_rates(struct frame frames[FRAMES], enum Allocati
 #ifdef BLOCK_PACKET_PREDICTION
 #include "block_packet_prediction.h"
 #include "joint_search.h"
+#include "spectral_refinement.h"
 #endif
 #ifdef BLOCK_DECODED_RERANK
 #include "block_decoded_lattice.h"
@@ -1018,9 +1011,6 @@ static void encode_coarse_block(rsvc_spectral_core *c2, unsigned char bits[BLOCK
 #endif
     int compressed = use_prefix(frames, mode);
     choose_shape_rates(frames, mode, compressed);
-#ifdef BLOCK_QUIET_SHAPES
-    choose_quiet_shapes(frames, mode, compressed);
-#endif
     choose_fine_groups(frames, mode, compressed);
     choose_refinement_group(frames, mode);
     const int adaptive_bands = mode == COARSE_GAIN_VOICING_BANDS || mode == COARSE_GAIN_SALIENCE_BANDS;
@@ -1314,6 +1304,8 @@ static void encode_coarse_block(rsvc_spectral_core *c2, unsigned char bits[BLOCK
         if (gain_width[i])
             rsvc_pack_binary(bits, &position, frames[i].gain_extra, gain_width[i]);
     }
+    encode_spectral_tail(frames, mode, shape_width, c2->rate_K_sample_freqs_kHz,
+                         weights, bits, &position);
     assert(position <= BLOCK_BITS);
     while (position < BLOCK_BITS)
         rsvc_pack_binary(bits, &position, 0, 1);
@@ -1327,9 +1319,6 @@ static int unpack_coarse_block(const unsigned char bits[BLOCK_BYTES], struct fra
     if (compressed < 0)
         return 0;
     choose_shape_rates(frames, mode, compressed);
-#ifdef BLOCK_QUIET_SHAPES
-    choose_quiet_shapes(frames, mode, compressed);
-#endif
     choose_fine_groups(frames, mode, compressed);
     choose_refinement_group(frames, mode);
     int use_nearby = neighbor_signal_present(frames, compressed, mode, position)
@@ -1428,6 +1417,8 @@ static int unpack_coarse_block(const unsigned char bits[BLOCK_BYTES], struct fra
         if (frames[i].refinement < 0 || frames[i].gain_extra < 0)
             return 0;
     }
+    if (!decode_spectral_tail(frames, bits, &position))
+        return 0;
     while (position < BLOCK_BITS) {
         if (read_field(bits, &position, 1) != 0)
             return 0;
