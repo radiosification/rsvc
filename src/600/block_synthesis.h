@@ -219,6 +219,49 @@ static void integrate_harmonics(MODEL *model, float spacing, const float spectru
     rescale_harmonics(model, adjusted);
 }
 
+/* Below the first spectral grid point (200 Hz), interpolation towards
+ * the DC endpoint can attenuate H1. Predict its amplitude relative to
+ * the mean of H2 through H8 using four trained ReLU units. */
+static void restore_fundamental(MODEL *model, float pitch_khz)
+{
+    enum { first = 2, last = 8, harmonics = last - first + 1, units = 4 };
+    const float cutoff_khz = 0.200f;
+    const float taper_khz = 0.060f;
+    if (!model->voiced || pitch_khz >= cutoff_khz || model->L < last)
+        return;
+
+    /* Folding the normalisation into the weights lets us use linear
+     * amplitudes directly. The final input is pitch in Hz times their sum. */
+    static const float weights[units][harmonics + 1] = {
+        {0.611452562f, -0.194924618f, 0.069740951f, -0.350070162f,
+         0.218230031f, -0.0896875065f, 0.127322088f, 0.000657901586f},
+        {0.253051943f, -1.64413553f, -0.0069115898f, -0.733886183f,
+         0.30803618f, -0.695596913f, -0.150951165f, 0.0020520351f},
+        {0.631185767f, 0.618295553f, 0.817037106f, 0.644495208f,
+         0.382854527f, 0.829184912f, 0.441870713f, -0.00615575425f},
+        {0.297803818f, -0.202034132f, 0.0235893762f, 0.159127567f,
+         0.0604673618f, -0.31897547f, 0.16554081f, 0.000199938441f}
+    };
+    float sum = 0.0f;
+    for (int h = first; h <= last; ++h)
+        sum += model->A[h];
+
+    const float pitch_input = pitch_khz * 1000.0f * sum;
+    float estimate = 0.0f;
+    for (int j = 0; j < units; ++j) {
+        float value = weights[j][harmonics] * pitch_input;
+        for (int h = first; h <= last; ++h)
+            value += weights[j][h - first] * model->A[h];
+        estimate += fmaxf(0.0f, value);
+    }
+
+    /* Only raise H1, up to 4x amplitude. Fade the boost out from 140 to 200 Hz. */
+    const float original = model->A[1];
+    const float boost = fminf(3.0f * original, fmaxf(0.0f, estimate - original));
+    const float mix = fminf(1.0f, (cutoff_khz - pitch_khz) * (1.0f / taper_khz));
+    model->A[1] += mix * boost;
+}
+
 static int grid_phase_fractional(enum SpectrumInterpolation profile)
 {
     return profile >= SPECTRUM_GRID_PHASE_FRACTIONAL && profile <= SPECTRUM_GRID_PHASE_STABLE;

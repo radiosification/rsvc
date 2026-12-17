@@ -242,6 +242,7 @@ function render(reset){
   add('rsvc','RSVC',rate);
   add('codec2',rate === 600 ? 'Codec2 700C' : 'Codec2',rate === 600 ? 700 : rate,
       rate === 600 ? 'codec2-700c' : 'codec2-'+rate);
+  if (rate === 600) add('codec2-450','Codec2 450',450,'codec2-450');
   if (rate !== 3200){
     add('melpe','MELPe',rate);
     if (!speaker.selectedOptions[0].hasAttribute('data-no-twelp')) add('twelp','TWELP',rate);

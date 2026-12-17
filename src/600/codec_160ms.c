@@ -1546,6 +1546,7 @@ static void synthesise_frame(rsvc_spectral_core *c2, short pcm[FRAME_SAMPLES], c
             if (fabsf(step) < 0.15f * model.Wo)
                 c2->ex_phase += 0.5f * step * c2->n_samp;
         }
+        restore_fundamental(&model, spacing);
         float model_power = 0.0f;
         for (int h = 1; h <= model.L; ++h)
             model_power += model.A[h] * model.A[h];
