@@ -8,7 +8,15 @@ static void learned_fine_weights(const struct frame *frame, const float *frequen
     for (int band = 0; band < GRID; band++) {
         const float middle = 1.25f * frame->shape[band];
         const float end = frame->shape[GRID + band];
-        const float base = weights[band] * weights[band];
+        float base = weights[band] * weights[band];
+        /* The base metric peaks near 1.5 kHz. Preserve more detail at
+         * either end of the grid when choosing voiced codewords. */
+        if (frame->voiced) {
+            const float low = 1.0f + 0.38f * limit_spectrum((0.98f - frequencies[band]) / 0.62f, 0.0f, 1.0f);
+            const float high = 1.0f + 0.28f * limit_spectrum((frequencies[band] - 2.1f) / 1.1f, 0.0f, 1.0f);
+            base *= low * low;
+            base *= high * high;
+        }
         const float consonant = frame->voiced ? 1.0f :
             1.0f + 0.35f * limit_spectrum((frequencies[band] - 1.6f) / 1.3f, 0.0f, 1.0f);
         /* The quantizer's stored midpoint has a 1.25x reconstruction

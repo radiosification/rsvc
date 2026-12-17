@@ -1,4 +1,6 @@
 /* RSVC modifications recorded on 2026-12-09 for the 600 bit/s integration. */
+/* 2026-12-17: assign random phase directly to unvoiced frames and
+ * nonperiodic upper harmonics at 600 bit/s. */
 
 /*---------------------------------------------------------------------------*\
 
@@ -157,11 +159,20 @@ void rsvc_spectral_phase_synth_zero_order(
     ex_phase[0] += (model->Wo)*n_samp;
     ex_phase[0] -= TWO_PI*floorf(ex_phase[0]/TWO_PI + 0.5);
 
+    /* A rotation preserves a uniform phase distribution. Skip the
+     * minimum-phase filter on noise while keeping the phase accumulator
+     * and consuming one random number per harmonic as usual. */
+    if (!model->voiced) {
+        for (m = 1; m <= model->L; ++m)
+            model->phi[m] = TWO_PI * (float)rsvc_random15(random) / rsvc_random15_max;
+        return;
+    }
+
     for(m=1; m<=model->L; m++) {
 
         /* generate excitation */
 
-        if (model->voiced && m * model->Wo < periodic_limit) {
+        if (m * model->Wo < periodic_limit) {
 	    float phi_m = 0;
 	    float Fs = 8000.0;
 	    float t0m = 0.0;
@@ -182,14 +193,9 @@ void rsvc_spectral_phase_synth_zero_order(
             Ex[m].imag = sinf(ex_phase[0]*m+phi_m);
         }
         else {
-
-            /* When a few samples were tested I found that LPC filter
-               phase is not needed in the unvoiced case, but no harm in
-               keeping it.
-            */
-            float phi = TWO_PI*(float)rsvc_random15(random)/rsvc_random15_max;
-            Ex[m].real = cosf(phi);
-            Ex[m].imag = sinf(phi);
+            /* No filter phase is computed at or above the cutoff. */
+            model->phi[m] = TWO_PI * (float)rsvc_random15(random) / rsvc_random15_max;
+            continue;
         }
 
 	if (phase_excitation_only) {

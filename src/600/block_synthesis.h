@@ -246,7 +246,9 @@ static void rate_k_phase(rsvc_spectral_core *c2, COMP phase[MAX_AMP + 1], const 
                 angles[i] += 0.30f * (history->grid_phase[i] - angles[i]);
         memcpy(history->grid_phase, angles, sizeof angles);
     }
-    for (int h = 1; h <= model->L; h++) {
+    /* The full envelope determines the lower phases. Synthesis assigns
+     * random phases directly from the periodic cutoff upwards. */
+    for (int h = 1; h <= model->L && h * model->Wo < c2->periodic_limit; h++) {
         const double position = h * model->Wo * size / TWO_PI;
         float angle;
         if (grid_phase_fractional(profile)) {

@@ -29,10 +29,6 @@
 #include "block_conditioned_fine.h"
 #endif
 
-#ifdef BLOCK_INFER_VOICING
-#include "inferred_voicing.h"
-#endif
-
 #ifdef BLOCK_DENSE_NOISE
 void gain32_enable_dense_gaussian(void);
 #endif
@@ -1201,32 +1197,6 @@ struct exact_fields {
 };
 
 #include "voicing_transition_timing.h"
-static void transition_features(float values[12], const float left[GRID],
-                                const float middle[GRID], const float right[GRID],
-                                const float levels[2], float last_gain)
-{
-    values[0] = levels[0] - last_gain;
-    values[1] = levels[1] - levels[0];
-    values[2] = levels[0];
-    for (unsigned i = 0; i < 3; ++i) {
-        float a = 0.0f, b = 0.0f, c = 0.0f;
-        const unsigned first = i == 0 ? 0 : i == 1 ? 7 : 17;
-        const unsigned last = i == 0 ? 7 : i == 1 ? 17 : GRID;
-        for (unsigned k = first; k < last; ++k) {
-            a += left[k];
-            b += middle[k];
-            c += right[k];
-        }
-        const float inverse = 1.0f / (last - first);
-        a = a * inverse - last_gain;
-        b = b * inverse - levels[0];
-        c = c * inverse - levels[1];
-        values[3 + i] = b;
-        values[6 + i] = b - a;
-        values[9 + i] = c - b;
-    }
-}
-
 
 static void waveform_level_features(float feature[8], const float *spectrum,
                                     const float levels[2], float previous, int hop)
@@ -1317,18 +1287,15 @@ static void synthesise_frame(rsvc_spectral_core *c2, short pcm[FRAME_SAMPLES], c
     int harmonic_count[HOPS], voiced[HOPS];
     rsvc_spectral_interp_Wo_v(wo, harmonic_count, voiced, c2->Wo_left, pitch, c2->voicing_left, frame->voiced);
     if (c2->voicing_left != frame->voiced) {
-        float transition[12];
-        transition_features(transition, c2->prev_rate_K_vec_, anchors[0], anchors[1], levels, c2->previous_gain);
-        const bool onset = frame->voiced != 0;
-        const float p0 = onset ? probability_onset_1(transition) : probability_release_1(transition);
-        const float p1 = onset ? probability_onset_2(transition) : probability_release_2(transition);
-        const float certainty = 0.800f;
-        const bool early = onset ? p0 >= certainty && p1 >= .50f : p0 <= 1.0f - certainty && p1 <= .50f;
-        const bool late = onset ? p1 <= 1.0f - certainty : p1 >= certainty;
-        if (early || late) {
-            const int hop = early ? 1 : 2;
-            voiced[hop] = early ? frame->voiced : c2->voicing_left;
-            wo[hop] = voiced[hop] ? (onset ? pitch : c2->Wo_left) : TWO_PI / 100.0f;
+        const float voiced_pitch = frame->voiced ? pitch : c2->Wo_left;
+        const int boundary = adaptive_voicing_boundary(c2->prev_rate_K_vec_, anchors[0], anchors[1],
+                                                       c2->previous_gain, levels, voiced_pitch, frame->voiced);
+        for (int hop = 0; hop < HOPS; ++hop) {
+            const int decision = hop < boundary ? c2->voicing_left : frame->voiced;
+            if (decision == voiced[hop])
+                continue;
+            voiced[hop] = decision;
+            wo[hop] = decision ? voiced_pitch : TWO_PI / 100.0f;
             harmonic_count[hop] = (int)floorf(PI / wo[hop]);
         }
     }
@@ -1372,19 +1339,6 @@ static void synthesise_frame(rsvc_spectral_core *c2, short pcm[FRAME_SAMPLES], c
         wo[3] = 0.5f * (wo[2] + pitch);
         for (int i = 1; i < HOPS; i++)
             harmonic_count[i] = (int)floorf(PI / wo[i]);
-    }
-#endif
-#ifdef BLOCK_INFER_VOICING
-    if (c2->voicing_left != frame->voiced) {
-        const float gains[] = {c2->previous_gain, levels[0], levels[1]};
-        const int boundary = infer_voicing_boundary(c2->prev_rate_K_vec_, anchors[0], anchors[1],
-                                                    gains, GRID, 1);
-        if (boundary != 2) {
-            const int hop = boundary == 1 ? 1 : 2;
-            voiced[hop] = hop < boundary ? c2->voicing_left : frame->voiced;
-            wo[hop] = voiced[hop] ? (hop < boundary ? c2->Wo_left : pitch) : TWO_PI / 100.0f;
-            harmonic_count[hop] = (int)floorf(PI / wo[hop]);
-        }
     }
 #endif
 
@@ -1555,12 +1509,15 @@ static void synthesise_frame(rsvc_spectral_core *c2, short pcm[FRAME_SAMPLES], c
                                    (interpolation >= SPECTRUM_PHASE_GRID_CONTINUOUS_SHORT &&
                                     interpolation <= SPECTRUM_PHASE_GRID_CONTINUOUS_BALANCED) ||
                                    (interpolation == SPECTRUM_PHASE_GRID_HIGH && spacing >= 0.155f);
-        if (model.voiced && use_grid_phase)
-            rate_k_phase(c2, phase, &model, spectrum, interpolation, history);
-        else
-            rsvc_spectral_determine_phase(&c2->c2const, phase, &model, NEWAMP1_PHASE_NFFT,
-                            c2->phase_fft_fwd_cfg, c2->phase_fft_inv_cfg);
-        adjust_voiced_phase(phase, &model, interpolation, c2->voicing_left != frame->voiced, &history->phase_state);
+        if (model.voiced) {
+            if (use_grid_phase)
+                rate_k_phase(c2, phase, &model, spectrum, interpolation, history);
+            else
+                rsvc_spectral_determine_phase(&c2->c2const, phase, &model, NEWAMP1_PHASE_NFFT,
+                                              c2->phase_fft_fwd_cfg, c2->phase_fft_inv_cfg);
+            adjust_voiced_phase(phase, &model, interpolation, c2->voicing_left != frame->voiced,
+                                &history->phase_state);
+        }
 #ifdef BLOCK_MIXED_EXCITATION
         const int exact = interpolation == SPECTRUM_EXACT_HARMONICS ||
                           interpolation == SPECTRUM_EXACT_GRID || interpolation == SPECTRUM_EXACT_FLOW;
