@@ -41,7 +41,6 @@ bool rsvc2400_decode(rsvc2400_decoder *s,int16_t *speech,const uint8_t *bits)
  assert(at==lpc12_prediction_bit);
  const int32_t gain=pair?0:gain_steps[wi>>4];
  const unsigned noise_code=pair?0:wi&15u;
- s->diffuse_noise=!pair&&(wi&8u);
  if(!pair)wi=0;
  const bool voiced=rsvc_synthesize_frame_20ms(s,speech,wi,ei,pair>>5,pair&31u,NULL,gain);
  apply_noise_envelope(speech,noise_code&7u,noise_code>>3);
@@ -80,8 +79,8 @@ M17_TX_HOT void rsvc2400_encode(rsvc2400_encoder *s,uint8_t *bits,const int16_t 
  if(!pair) {
   /* The pitch field carries midpoint gain and noise timing in unvoiced frames. */
   const unsigned bright=is_bright_noise(s->filtered_speech);
-  const int32_t predicted=(s->previous_gain+endpoint_gain)/2;
-  pitch=(select_midpoint_gain(measured-predicted)<<4)|(bright<<3)|
+  const int32_t gain_target=rsvc_midpoint_gain_target(s->previous_gain,endpoint_gain,measured,true);
+  pitch=(select_midpoint_gain(gain_target)<<4)|(bright<<3)|
          choose_noise_envelope(s->filtered_speech,bright);
  }
  rsvc_pack_pitch_gain(bits,&at,pitch,frame.gain);

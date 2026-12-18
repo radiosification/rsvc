@@ -140,8 +140,7 @@ M17_TX_HOT void rsvc3200_encode(rsvc3200_encoder *s,uint8_t *bits,const int16_t 
  uint8_t weights[spectral_order];
  const bool valid_midpoint=rsvc_analyze_midpoint_envelope(s,midpoint_prefix,&frame,mid_target,weights,&log_gain);
  const int32_t endpoint_gain=rsvc_gain_from_index(frame.gain);
- const int32_t predicted_gain=(s->previous_gain+endpoint_gain)/2;
- const int32_t gain_target=log_gain-predicted_gain;
+ const int32_t gain_target=rsvc_midpoint_gain_target(s->previous_gain,endpoint_gain,log_gain,!pair);
  const unsigned detail=pair?0:choose_unvoiced_gain(gain_target);
  const unsigned pitch=pair?frame.pitch:choose_noise_envelope(s->filtered_speech)|(detail<<4);
  if(allow_prediction&&valid_midpoint) {

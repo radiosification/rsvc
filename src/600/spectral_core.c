@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: LGPL-2.1-only */
 /* RSVC modifications recorded on 2026-12-09 for the 600 bit/s integration. */
 /* 2026-12-17: advance the phase generator by a fixed stride per hop. */
+/* 2026-12-18: use equal-power overlap between unvoiced hops. */
 /* Spectral-grid analysis and synthesis from Codec2 by David Rowe and contributors. */
 #include <math.h>
 #include <assert.h>
@@ -37,6 +38,11 @@ bool rsvc_spectral_core_init(rsvc_spectral_core *state, rsvc_pitch_state *pitch_
         if (!state->fftr_inv_cfg || !state->phase_fft_fwd_cfg || !state->phase_fft_inv_cfg)
             goto failed;
         rsvc_spectral_make_synthesis_window(&state->c2const, state->Pn);
+        /* The two halves of the trapezoid weight independent noise windows. */
+        for (int i = 0; i < state->n_samp; ++i) {
+            const float rise = state->Pn[i], fall = state->Pn[i + state->n_samp];
+            state->noise_overlap_gain[i] = 1.0f / sqrtf(rise * rise + fall * fall);
+        }
         state->phase_random = 1;
         state->periodic_limit = TWO_PI;
     }
@@ -114,6 +120,10 @@ void rsvc_synthesize_spectral_10ms(rsvc_spectral_core *state, int16_t *pcm,
         for (int h = 1; h <= model->L; ++h)
             model->A[h] *= amplitude_scale;
     rsvc_spectral_synthesise(hop, state->fftr_inv_cfg, state->Sn_, model, state->Pn, 1);
+    if (!model->voiced && state->previous_unvoiced)
+        for (int i = 0; i < hop; ++i)
+            state->Sn_[i] *= state->noise_overlap_gain[i];
+    state->previous_unvoiced = !model->voiced;
     for (int i = 0; i < hop; ++i)
         state->Sn_[i] *= gain;
     limit_output(state->Sn_, hop);

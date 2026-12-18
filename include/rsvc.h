@@ -84,9 +84,6 @@ typedef struct {
     int32_t energy, bg, overlap[160];
     int voiced;
     bool previous_half_voiced;
-#if !defined(RSVC_RATE) || RSVC_RATE == 2400
-    bool diffuse_noise;
-#endif
     rsvc_noise_floor noise_floor;
 #if !defined(RSVC_RATE)
     bool mode3200;

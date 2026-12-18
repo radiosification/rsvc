@@ -26,6 +26,17 @@ static inline int32_t rsvc_gain_from_index(unsigned index)
 #else
 #define RSVC_CORE_INIT
 
+/* At the gain floor, a negative unvoiced correction would make steady
+ * silence dip once per 20 ms packet, creating a 50 Hz pulse. */
+static inline int32_t rsvc_midpoint_gain_target(int32_t previous, int32_t endpoint,
+                                                int32_t measured, bool unvoiced)
+{
+    const int32_t target = measured - (previous + endpoint) / 2;
+    if (unvoiced && target < 0 && previous == endpoint && endpoint == rsvc_gain_from_index(0))
+        return 0;
+    return target;
+}
+
 /* Interpolate earlier on a release and later on an attack. */
 static inline int32_t rsvc_2400_midpoint_numerator(int32_t gain_delta)
 {

@@ -93,13 +93,13 @@ static void synthesize_frame(rsvc1200_decoder *state, const lpc_spectral_vector 
                       (8u * pitch > 11u * state->wo || 8u * state->wo > 11u * pitch);
     const uint32_t start = continuous && !jump ? state->wo : pitch;
     int32_t amplitude[81];
-    amplitudes(state, lsp, pitch, (int)harmonics, gain, state->envelope_re, state->envelope_im,
-               amplitude, NULL, 0);
+    const int32_t noise_gain = amplitudes(state, lsp, pitch, (int)harmonics, gain,
+                                          state->envelope_re, state->envelope_im, amplitude, 0);
     if (!voiced)
-        amplitude[1] = mul(amplitude[1], 1049, 15);
+        amplitude[1] = mul(amplitude[1], first_noise_floor, 15);
 
     synthesize(state, pcm, start, pitch, (int)harmonics, mask, jump, false, amplitude,
-               state->envelope_re, state->envelope_im, NULL);
+               state->envelope_re, state->envelope_im, noise_gain);
 
     /* Move partway toward the next coded pitch on the second hop. */
     const bool can_glide = continuous && !jump;
@@ -112,10 +112,10 @@ static void synthesize_frame(rsvc1200_decoder *state, const lpc_spectral_vector 
     const unsigned second_harmonics = finish == pitch ? harmonics : 0x80000000u / finish;
     if (finish != pitch) {
         amplitudes(state, lsp, finish, (int)second_harmonics, gain, state->envelope_re, state->envelope_im,
-                   amplitude, NULL, 0);
+                   amplitude, 0);
     }
     synthesize(state, pcm + 80, pitch, finish, (int)second_harmonics, mask, false, false, amplitude,
-               state->envelope_re, state->envelope_im, NULL);
+               state->envelope_re, state->envelope_im, noise_gain);
     state->wo = finish;
     state->voiced = voiced;
 }
